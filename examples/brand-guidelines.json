@@ -1,0 +1,22 @@
+{
+  "colors": {
+    "primary": "#0EA5E9",
+    "secondary": "#F97316",
+    "accent": "#111827",
+    "tolerance": 40
+  },
+  "fonts": {
+    "headline": "Inter",
+    "body": "Inter"
+  },
+  "logo": {
+    "path": "./examples/assets/logo.png",
+    "minWidthPx": 160,
+    "safeZonePct": 4
+  },
+  "voice": {
+    "tone": "confident, warm, active — celebrate movement without hype or superlatives",
+    "avoid": ["cheap", "guaranteed", "miracle", "revolutionary"]
+  },
+  "prohibitedWords": ["hangover", "unlimited"]
+}

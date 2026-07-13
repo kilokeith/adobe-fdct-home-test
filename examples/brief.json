@@ -1,0 +1,20 @@
+{
+  "campaignName": "Summer Hydration Push 2026",
+  "products": [
+    {
+      "name": "AquaBurst Sparkling Water",
+      "description": "A chilled can of AquaBurst sparkling water with citrus garnish, condensation droplets, bright natural sunlight, fresh and energetic mood, product-hero composition with clean negative space at the top for a headline",
+      "assetHint": "aquaburst-can.png"
+    },
+    {
+      "name": "VitaGlow Electrolyte Mix",
+      "description": "A glass of vibrant orange VitaGlow electrolyte drink beside its sachet, active outdoor lifestyle setting, dewy freshness, warm morning light, clean composition with room at the bottom for text",
+      "assetHint": null
+    }
+  ],
+  "targetRegion": "Mexico and Quebec",
+  "targetAudience": "Active millennials and Gen Z who exercise outdoors",
+  "campaignMessage": "Refresh your every move.",
+  "locales": ["en", "es", "fr"],
+  "aspectRatios": ["1:1", "9:16", "16:9"]
+}
