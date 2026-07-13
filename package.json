@@ -8,10 +8,18 @@
     "start": "next start",
     "lint": "eslint",
     "cli": "tsx cli/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "probe:font": "tsx scripts/font-probe.ts",
+    "probe:bedrock-models": "tsx scripts/aws-probe-bedrock-models.ts",
+    "probe:bedrock-image": "tsx scripts/aws-probe-bedrock-image.ts",
+    "probe:bedrock-copy": "tsx scripts/aws-probe-bedrock-copy.ts",
+    "probe:s3": "tsx scripts/aws-probe-s3.ts",
+    "probe:cognito": "tsx scripts/aws-probe-cognito.ts"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.658.0",
+    "@aws-sdk/client-s3": "^3.1085.0",
+    "@next/env": "^16.2.10",
     "next": "16.2.10",
     "react": "19.2.4",
     "react-dom": "19.2.4",
@@ -20,6 +28,8 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@aws-sdk/client-bedrock": "^3.1085.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1085.0",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",
