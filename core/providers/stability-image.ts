@@ -88,8 +88,14 @@ export class StabilityImageProvider implements ImageProvider {
 
     // Build the request body. Only include optional fields when they have a
     // value — Stability's schema tolerates omissions but not `undefined`s
-    // serialized as `null` in some edge cases. `seed: 0` = "random per call";
-    // pass a fixed non-zero seed for reproducible demos.
+    // serialized as `null` in some edge cases. `seed: 0` is a FIXED seed to
+    // Stability (NOT "random per call" — that was wrong in a prior version
+    // of this comment). We rely on that determinism: `req.seed` is unset by
+    // default, so every hero generation for the same prompt reproduces the
+    // same image — deliberate, for reproducible demos. A caller that wants
+    // a genuinely different image for the same prompt (e.g. the web app's
+    // hero Regenerate button, see `run-campaign.ts::generateHero`'s
+    // `seedOverride` param) must pass an explicit, different `req.seed`.
     const body: Record<string, unknown> = {
       prompt: req.prompt,
       mode: "text-to-image",

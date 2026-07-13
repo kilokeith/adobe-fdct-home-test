@@ -8,28 +8,136 @@ One shared core, two entry points: a headless CLI and a Next.js web app.
 
 ### Prerequisites
 
-- Node <version>, an AWS account with Bedrock **model access** granted for
-  `stability.sd3-5-large-v1:0` (us-west-2) and Claude Haiku 4.5.
-- `cp .env.example .env` and fill: AWS*REGION, AWS_PROFILE, S3_BUCKET,
-  COGNITO*\* (web only).
+- Node >=20.9.0 (per `next`'s `engines` field) and [pnpm](https://pnpm.io).
+- An AWS account with Bedrock **model access** granted for
+  `stability.sd3-5-large-v1:0` (us-west-2) and Claude Haiku 4.5. Without
+  this, both the CLI and the web app still run end-to-end — see "Running
+  without AWS credentials" below.
+- `pnpm install`
+- `cp .env.example .env` and fill in `AWS_REGION`, `AWS_PROFILE` (or
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`), the `BEDROCK_*` model IDs,
+  and `S3_BUCKET` (web only — see "Storage" below). `COGNITO_*` /
+  `NEXT_PUBLIC_COGNITO_*` are optional; leaving them unset runs the web app
+  in local-dev mode with no sign-in gate.
+
+### Running without AWS credentials
+
+`core/providers/factory.ts` falls back to `FakeImageProvider` /
+`FakeCopyProvider` whenever `AWS_REGION` or the Bedrock model IDs are unset
+or still the `.env.example` placeholder — no code path change needed. Fakes
+render a deliberately-obvious flat-color hero (never mistakable for a real
+generation) through the SAME compositor, crop, font, and QA code as real
+Bedrock output, so this is a real way to exercise the whole pipeline —
+including the font/logo rendering and the brand-compliance check flagging
+the fake hero as off-brand (expected: the flat placeholder color isn't
+close to any real brand color) — without spending anything.
 
 ### CLI (this is the assignment's core, standalone)
 
 ```
-pnpm run cli -- generate --brief ./examples/brief.json --assets ./examples/assets --out ./out
+pnpm run cli generate --brief ./examples/brief.json --assets ./examples/assets --out ./out
 ```
 
-Outputs `out/<campaignId>/<product>/<ratio>/<locale>.png` + `manifest.json` + `stats.json`.
+> **No `--` before `generate`.** `pnpm run cli -- generate ...` looks like
+> the idiomatic way to forward args, but `tsx` (unlike a plain `node -e`)
+> passes the literal `--` token through into `process.argv`. Node's
+> `util.parseArgs` then treats THAT as its own option-terminator and dumps
+> every following token — including `--brief`, `--assets`, `--out` — into
+> `positionals` unparsed, so `values.brief` stays `undefined` and the CLI
+> exits with "Missing required --brief <path>". Omitting the pnpm-level
+> `--` (there's nothing ambiguous to separate here — `cli` takes no flags
+> of its own) avoids the bug entirely.
+
+Outputs `out/campaigns/<campaignId>/<product-slug>/<ratio>/<locale>.png` +
+`_hero/<product-slug>/` (diagnostic pre-composite crops) + `manifest.json`
++ `stats.json`, all under `out/campaigns/<campaignId>/`.
 
 ### Web app
 
 ```
-pnpm run dev   # sign in via Cognito, build/upload a brief, generate, fine-tune, view dashboard
+pnpm run dev   # sign in via Cognito if configured, build/upload a brief, generate, fine-tune, view dashboard
 ```
+
+Open http://localhost:3000. The saved-campaigns list at `/campaigns` only
+shows anything if `STORAGE_DRIVER=s3` is set (see `.env.example`) — the FS
+driver has no cross-run index, by design (see Assumptions & limitations).
 
 ## Example input / output
 
-<paste example brief.json + a screenshot of the output tree and one post>
+`examples/brief.json` (2 products, 3 locales, all 3 ratios):
+
+```json
+{
+  "campaignName": "Summer Hydration Push 2026",
+  "products": [
+    {
+      "name": "AquaBurst Sparkling Water",
+      "description": "A chilled can of AquaBurst sparkling water with citrus garnish, ...",
+      "assetHint": "aquaburst-can.png"
+    },
+    {
+      "name": "VitaGlow Electrolyte Mix",
+      "description": "A glass of vibrant orange VitaGlow electrolyte drink beside its sachet, ...",
+      "assetHint": null
+    }
+  ],
+  "targetRegion": "Mexico and Quebec",
+  "targetAudience": "Active millennials and Gen Z who exercise outdoors",
+  "campaignMessage": "Refresh your every move.",
+  "locales": ["en", "es", "fr"],
+  "aspectRatios": ["1:1", "9:16", "16:9"]
+}
+```
+
+Running that brief (`pnpm run cli generate --brief ./examples/brief.json --assets ./examples/assets --out ./out`, fake providers — no AWS creds in this environment) produces:
+
+```
+out/campaigns/run-<timestamp>/
+├── manifest.json                              # brief + every hero/copy/tile outcome
+├── stats.json                                 # aggregated run metrics
+├── _hero/                                     # diagnostic: raw hero + pre-composite crops
+│   ├── aquaburst-sparkling-water/{hero,1x1,9x16,16x9}.png
+│   └── vitaglow-electrolyte-mix/{hero,1x1,9x16,16x9}.png
+├── aquaburst-sparkling-water/
+│   ├── 1:1/{en,es,fr}.png
+│   ├── 9:16/{en,es,fr}.png
+│   └── 16:9/{en,es,fr}.png
+└── vitaglow-electrolyte-mix/
+    ├── 1:1/{en,es,fr}.png
+    ├── 9:16/{en,es,fr}.png
+    └── 16:9/{en,es,fr}.png
+```
+
+One finished tile (`aquaburst-sparkling-water/1:1/en.png`) from that run —
+fake hero, but real Adobe Clean text via the compositor and the real brand
+logo (both real code paths; only the hero image itself is a fake
+placeholder, and the reused input asset — `assetHint: "aquaburst-can.png"`
+— is visible as a dark rounded rectangle since that example asset is a
+plain product silhouette, not a photographic hero):
+
+![Sample output tile](examples/sample-output/aquaburst-1x1-en.png)
+
+`stats.json` from that same fake run (cost is $0 because no Bedrock calls
+were made; `brandCompliancePassRate: 0` is expected — the fake hero's flat
+color is deliberately far from every real brand color, see "Running without
+AWS credentials" above):
+
+```json
+{
+  "variantsProduced": 18,
+  "heroImagesGenerated": 1,
+  "heroImagesReused": 1,
+  "costPerVariantUsd": 0,
+  "totalCostUsd": 0,
+  "timeSavedMinutes": 540,
+  "timeReductionPct": 100,
+  "brandCompliancePassRate": 0,
+  "heroLatencyP50Ms": 0,
+  "heroLatencyP95Ms": 0,
+  "pipelineMinutes": 0,
+  "apiCalls": 8
+}
+```
 
 ## Architecture & key design decisions
 
@@ -120,6 +228,23 @@ pnpm run dev   # sign in via Cognito, build/upload a brief, generate, fine-tune,
   data on FS or in S3.
 - **`localStorage` for working state; S3 for uploads + finalized campaigns.**
 - **Rule-based region→locale suggestions** (deterministic, defensible).
+- **Text always renders in Adobe Clean — not a brand-configurable font.**
+  `BrandGuidelinesSchema` intentionally has NO `fonts` field. A brand-
+  configurable typeface was considered; doing it for real means registering
+  an arbitrary font family with the render environment (libvips/fontconfig)
+  per brand, which is a real deployment risk this close to done. A schema
+  field the compositor never read was worse than no field, so it was
+  removed rather than left as a decorative no-op.
+- **Deterministic seed by default; Regenerate deliberately breaks it.**
+  `stability-image.ts` sends `seed: 0` whenever the caller doesn't supply
+  one, and Stability treats `0` as a FIXED seed — so a run is reproducible
+  by default (same brief + same brand → same hero), useful for demos and
+  diffing. The one place that would be actively broken by that determinism
+  is the web app's hero Regenerate button: reusing the same fixed seed
+  would silently return the identical image and look like a no-op. Its
+  route (`api/campaigns/[id]/regenerate`) passes `generateHero` a fresh
+  random `seedOverride` for that one call only, so Regenerate always
+  changes the result while the original run stays reproducible.
 
 ## Success metrics (dashboard)
 
@@ -128,6 +253,36 @@ brand-compliance pass rate · hero-generation latency p50/p95. All from real
 run data; `manualMinutesPerVariant` is a stated, adjustable assumption.
 Latency percentiles measure the HERO calls (the expensive, user-visible
 operation); copy calls are sub-second and drown that signal.
+
+## Testing
+
+```
+pnpm test          # runs once
+pnpm test:watch    # watch mode
+```
+
+Targeted unit tests (Vitest) for `/core`'s PURE functions — the parts with
+a checkable right answer, independent of any AI call:
+
+- `tests/pipeline/crop.test.ts` — `cropToRatio`'s deterministic crop math.
+  Places colored markers at known source coordinates and asserts where they
+  land post-crop, which pins the actual focal-point CONTRACT (not just
+  output dimensions) — including that 1:1 is product-anchored while 9:16 is
+  source-centered, and that the edge-clamp behavior doesn't go negative.
+- `tests/stats/metrics.test.ts` — `computeStats`'s cost/latency aggregation,
+  p50/p95 percentiles, time-saved math, and divide-by-zero guards.
+- `tests/qa/prohibited-word-check.test.ts` — whole-word boundary matching
+  (no false-positive on a prohibited word as a substring of a longer word),
+  case-insensitivity, Unicode word boundaries, regex-metacharacter escaping.
+- `tests/qa/hero-palette-check.test.ts` — the weighted-RGB color-distance
+  formula, verified against an independent reimplementation of the same
+  documented math, not just the pass/fail boolean.
+
+Everything else (providers, compositor's font/SVG rendering, storage
+backends, API routes, UI) either calls AWS, touches the filesystem/S3, or
+needs a browser — validated by running the CLI/web app directly (see
+Quickstart) rather than mocked in a unit test suite, per the project's
+"no mock objects" convention.
 
 ## Assumptions & limitations
 
@@ -148,25 +303,7 @@ operation); copy calls are sub-second and drown that signal.
 
 ## Bonus features implemented
 
-Brand compliance (logo presence + brand-color coverage) · insights dashboard ·
-localization (English + Spanish demoed; En/Es/Ja/Fr supported).
-
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
-
-## Getting Started
-
-First, run the development server:
-
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
-
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Brand compliance (logo presence + brand-color coverage) · prohibited-word
+check on generated copy · insights dashboard · localization (English +
+Spanish demoed; En/Es/Ja/Fr supported) · saved-campaigns list (S3-backed,
+cold-load on server restart).

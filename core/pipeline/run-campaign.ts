@@ -121,7 +121,15 @@ export interface RunContext {
   manualMinutesPerVariant: number;
   /** p-limit ceiling — honored across all three pipeline phases. */
   concurrency: number;
-  /** Fixed seed → reproducible demo. Fake provider echoes it. */
+  /**
+   * Seed passed to the image provider on hero generation. `undefined` here
+   * still resolves to a FIXED seed downstream (`stability-image.ts` sends
+   * `seed: 0` when unset) — so runs are deterministic/reproducible by
+   * default, not just when this is explicitly set. Fake provider echoes it.
+   * `generateHero`'s `seedOverride` param exists specifically to break this
+   * determinism for one call (Regenerate) without changing the run-wide
+   * default.
+   */
   seed?: number;
   /**
    * When the web API starts a run it passes the UUID it already allocated
@@ -260,6 +268,13 @@ export interface CampaignRunResult {
  * intermediates + runs the same palette QA. A miss falls through to
  * generation. Reused heroes carry `reused: true` and
  * `model: REUSED_HERO_MODEL` in the manifest.
+ *
+ * SEED: `ctx.seed` is deterministic by default (see `RunContext.seed`), so
+ * calling this twice for the same product with the same `ctx` normally
+ * reproduces the same hero. `seedOverride` — used by the web app's hero
+ * Regenerate endpoint — replaces `ctx.seed` for THIS call only, so a
+ * Regenerate click actually produces a different image instead of silently
+ * returning the same one. The initial run (no override) stays reproducible.
  */
 export async function generateHero(
   product: CampaignBrief["products"][number],
@@ -267,6 +282,7 @@ export async function generateHero(
   ctx: RunContext,
   campaignId: string,
   hooks?: RunHooks,
+  seedOverride?: number,
 ): Promise<HeroBundle> {
   const heroJob: HeroJob = { kind: "hero", campaignId, product: product.name };
   const productSlug = slug(product.name);
@@ -325,7 +341,7 @@ export async function generateHero(
       negativePrompt: HERO_NEGATIVE_PROMPT,
       ratio: HERO_SOURCE_RATIO,
       tier: ctx.tier,
-      seed: ctx.seed,
+      seed: seedOverride ?? ctx.seed,
     });
 
     const heroWrite = await ctx.store.writeIntermediate(

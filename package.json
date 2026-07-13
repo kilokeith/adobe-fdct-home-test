@@ -9,6 +9,8 @@
     "lint": "eslint",
     "cli": "tsx cli/index.ts",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "probe:font": "tsx scripts/font-probe.ts",
     "probe:crop-geometry": "tsx scripts/crop-geometry-probe.ts",
     "probe:bedrock-models": "tsx scripts/aws-probe-bedrock-models.ts",
@@ -42,6 +44,7 @@
     "eslint-config-next": "16.2.10",
     "tailwindcss": "^4",
     "tsx": "^4.19.2",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^4.1.10"
   }
 }

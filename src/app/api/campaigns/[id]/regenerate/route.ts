@@ -70,7 +70,22 @@ export async function POST(
     }
 
     // Re-run hero for this product. Existing copy bundles are untouched.
-    const newHeroBundle = await generateHero(product, brief, ctx, campaignId);
+    //
+    // SEED: `ctx.seed` is deterministic (see `RunContext.seed` in
+    // run-campaign.ts) — reusing it here would send Stability the exact
+    // same seed as the original run and return the exact same image,
+    // making the Regenerate button look broken. Passing a fresh random
+    // seed override breaks that determinism for THIS call only; the
+    // original run's reproducibility is untouched.
+    const heroSeedOverride = Math.floor(Math.random() * 0xffffffff);
+    const newHeroBundle = await generateHero(
+      product,
+      brief,
+      ctx,
+      campaignId,
+      undefined,
+      heroSeedOverride,
+    );
     job.heroBundles.set(product.name, newHeroBundle);
     updateJob(id, { heroBundles: job.heroBundles });
 

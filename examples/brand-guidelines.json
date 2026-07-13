@@ -6,10 +6,6 @@
     "overlayText": "#FFFFFF",
     "tolerance": 40
   },
-  "fonts": {
-    "headline": "Adobe Clean",
-    "body": "Adobe Clean"
-  },
   "logo": {
     "path": "./examples/assets/adobe-logo.svg",
     "minWidthPx": 160,

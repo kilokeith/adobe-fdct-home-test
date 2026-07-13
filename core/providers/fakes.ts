@@ -2,7 +2,8 @@
  * Fake providers — deterministic offline fallback + CI shim.
  *
  * PIPELINE USAGE (Phase 2 architecture): the pipeline calls `FakeImageProvider`
- * ONCE per product with `ratio: "9:16"`, then crops to other ratios via
+ * ONCE per product with `ratio: HERO_SOURCE_RATIO` (currently "16:9", see
+ * `core/config/aspect-ratios.ts`), then crops to other ratios via
  * `core/pipeline/crop.ts`. Fakes still accept any ratio via the interface so
  * tests that want to bypass the crop step can request a ratio directly.
  *

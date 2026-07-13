@@ -107,6 +107,9 @@ export class ClaudeCopyProvider implements CopyProvider {
             // Prefilled assistant turn — the model continues from here.
             { role: "assistant", content: [{ text: ASSISTANT_PREFILL }] },
           ],
+          // maxTokens: 200 is a model-call output cap (headline + cta is a
+          // ~20-word JSON object) — a safety ceiling against a runaway
+          // generation, not a business/env-configurable setting.
           inferenceConfig: { temperature: 0.4, maxTokens: 200 },
         }),
       );

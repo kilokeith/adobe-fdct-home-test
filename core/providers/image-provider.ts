@@ -5,12 +5,13 @@
  * one-file change.
  *
  * PIPELINE USAGE (Phase 2 architecture): the pipeline calls `generate`
- * ONCE per product with `ratio: "9:16"`. The other two ratios come from
- * cropping the returned tall canvas via `core/pipeline/crop.ts`. The
- * interface stays polymorphic on `ratio` — providers can still generate
- * any of the three natively — but the pipeline exercises only the 9:16
- * path. If we ever want per-ratio native generation back, no interface
- * change is needed; the call sites in `run-campaign.ts` change.
+ * ONCE per product with `ratio: HERO_SOURCE_RATIO` (currently "16:9", see
+ * `core/config/aspect-ratios.ts`). The other two ratios come from cropping
+ * the returned wide canvas via `core/pipeline/crop.ts`. The interface stays
+ * polymorphic on `ratio` — providers can still generate any of the three
+ * natively — but the pipeline exercises only the `HERO_SOURCE_RATIO` path.
+ * If we ever want per-ratio native generation back, no interface change is
+ * needed; the call sites in `run-campaign.ts` change.
  */
 // Ratio is defined once in core/config/aspect-ratios.ts and re-exported here
 // so provider consumers still get it from the "providers" namespace they

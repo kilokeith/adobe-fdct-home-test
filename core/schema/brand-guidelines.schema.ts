@@ -2,7 +2,8 @@
  * Brand guidelines contract — the SAME document feeds three consumers so they
  * cannot drift:
  *   - the copy provider (voice + prohibitedWords → prompt input)
- *   - the compositor (colors + fonts → SVG text overlay)
+ *   - the compositor (colors → SVG text overlay; font is NOT brand-configurable,
+ *     see the comment above `logo` below)
  *   - the compliance check (colors + tolerance + logo placement)
  *
  * Validating brand guidelines through this ONE schema is why a change to the
@@ -35,12 +36,13 @@ export const BrandGuidelinesSchema = z.object({
     // 0 = exact match required; ~40 = generous room for gradients/anti-aliasing.
     tolerance: z.number().int().min(0).max(255),
   }),
-  fonts: z.object({
-    // Names must match a font family installed in the render environment
-    // (libvips/fontconfig for Sharp). See compositor.ts, gotcha #2.
-    headline: z.string().min(1),
-    body: z.string().min(1),
-  }),
+  // NO `fonts` field here. Text rendering ALWAYS uses Adobe Clean
+  // (`core/config/fonts.ts::ADOBE_CLEAN_FAMILY`), inlined as woff2 bytes by
+  // `render-pack.ts` — the compositor never reads a brand-supplied family.
+  // A brand-configurable font was considered and deliberately dropped:
+  // doing it for real means registering an arbitrary font with the render
+  // environment (libvips/fontconfig) per brand, which is a real deployment
+  // risk. A schema field nobody read was worse than no field.
   logo: z.object({
     path: z.string().min(1), // filesystem path to the logo asset
     minWidthPx: z.number().int().positive(),
