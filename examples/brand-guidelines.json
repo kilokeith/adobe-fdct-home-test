@@ -1,8 +1,9 @@
 {
   "colors": {
-    "primary": "#0EA5E9",
-    "secondary": "#F97316",
+    "primary": "#00f2fe",
+    "secondary": "#FA0C00",
     "accent": "#111827",
+    "overlayText": "#FFFFFF",
     "tolerance": 40
   },
   "fonts": {
@@ -10,7 +11,7 @@
     "body": "Inter"
   },
   "logo": {
-    "path": "./examples/assets/logo.png",
+    "path": "./examples/assets/adobe-logo.svg",
     "minWidthPx": 160,
     "safeZonePct": 4
   },

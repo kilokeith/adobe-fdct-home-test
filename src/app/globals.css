@@ -1,15 +1,29 @@
 @import "tailwindcss";
 
+/*
+ * Ship-brand CSS variables. `--brand-red` is the single source of truth
+ * for the color in CSS-land; anything Tailwind exposes below references it.
+ *
+ * NOTE: `#FA0C00` MUST match `ADOBE_BRAND_RED` in `core/config/theme.ts`.
+ * Kept as a literal here because CSS can't import TS values; the two files
+ * cross-reference each other so any drift is a review-time catch.
+ */
 :root {
   --background: #ffffff;
   --foreground: #171717;
+  --brand-red: #FA0C00;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+  /*
+   * Exposes `bg-brand-red`, `text-brand-red`, `border-brand-red`, etc.
+   * utilities to Tailwind, all reading from the same :root variable above.
+   */
+  --color-brand-red: var(--brand-red);
   --font-sans: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
-  --font-condensed: var(--font-font-condensed), sans-serif;
+  --font-condensed: var(--font-condensed), sans-serif;
 }
 
 @media (prefers-color-scheme: dark) {

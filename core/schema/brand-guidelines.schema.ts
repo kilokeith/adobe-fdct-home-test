@@ -24,6 +24,13 @@ export const BrandGuidelinesSchema = z.object({
     primary: HexColor,
     secondary: HexColor,
     accent: HexColor,
+    // Fill color for compositor-rendered headline + CTA text. Distinct from
+    // `primary` because the compositor ALWAYS renders text over a dark
+    // legibility scrim — using `primary` (often the brand's signature blue,
+    // which is close to the hero image tone) would produce low-contrast /
+    // invisible text. Configurable so a change here immediately changes
+    // output; not hard-coded to white.
+    overlayText: HexColor,
     // weighted-RGB distance units; see core/compliance/brand-check.ts.
     // 0 = exact match required; ~40 = generous room for gradients/anti-aliasing.
     tolerance: z.number().int().min(0).max(255),

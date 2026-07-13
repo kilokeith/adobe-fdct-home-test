@@ -29,6 +29,8 @@ import type { ImageProvider, ImageTier, Ratio } from "../providers/image-provide
 import type { CopyProvider } from "../providers/copy-provider";
 import type { AssetStore } from "../storage/asset-store";
 import { computeStats, type AssetResult } from "../stats/metrics";
+import { loadRenderPack, type RenderPack } from "./render-pack";
+import { compositeMessage } from "./compositor";
 
 // ── public types ─────────────────────────────────────────────────────────────
 
@@ -105,6 +107,7 @@ export async function generateAsset(
   },
   brief: CampaignBrief,
   ctx: RunContext,
+  pack: RenderPack,
   hooks?: RunHooks,
 ): Promise<TileOutcome> {
   const { campaignId, product, ratio, locale } = tile;
@@ -162,10 +165,16 @@ export async function generateAsset(
       costUsd: image.costUsd,
     });
 
-    // Phase 1 inserts the compositor here (SVG text overlay via Sharp).
-    // Phase 0 writes the raw provider bytes so the folder contract is proven
-    // before any pixel work is added.
-    const written = await ctx.store.writeAsset(imageJob, image.image);
+    // Composite the localized headline + CTA + logo onto the hero image.
+    // The RenderPack was built and validated at run start, so a missing
+    // logo or font would have failed the run before we got here.
+    const composited = await compositeMessage(image.image, {
+      headline: copy.headline,
+      cta: copy.cta,
+      ratio,
+      pack,
+    });
+    const written = await ctx.store.writeAsset(imageJob, composited);
     emit("image", "completed", { latencyMs: image.latencyMs });
 
     return {
@@ -214,6 +223,15 @@ export async function runCampaign(
   const campaignId = `run-${Date.now()}`;
   const outcomes: TileOutcome[] = [];
 
+  // COMPLIANCE-BY-CONSTRUCTION GATE. Build the render pack (logo bytes,
+  // font bytes, palette) once, up front. If the brand doc points at a
+  // missing logo or an unreadable font, the whole run fails HERE with a
+  // specific error — before a single tile can render. No code path below
+  // can produce a "post" without the brand mark, so we don't need a
+  // post-composite compliance scanner for controlled assets. See
+  // core/pipeline/render-pack.ts for the rationale.
+  const pack = await loadRenderPack(ctx.brand);
+
   // Accept but do not use in Phase 0. Phase 5 replaces the triple-nested loop
   // below with p-limit(ctx.concurrency) over the Cartesian product.
   void ctx.concurrency;
@@ -225,6 +243,7 @@ export async function runCampaign(
           { campaignId, product, ratio, locale },
           brief,
           ctx,
+          pack,
           hooks,
         );
         outcomes.push(outcome);
