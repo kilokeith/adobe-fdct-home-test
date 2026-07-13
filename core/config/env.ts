@@ -1,3 +1,4 @@
+import { loadEnvConfig } from "@next/env";
 /**
  * The ONLY module that reads `process.env`. Everywhere else asks this file for
  * a strongly-typed `Env` object.
@@ -46,10 +47,7 @@ export const DEFAULT_STORAGE_DRIVER = "fs" as const;
 /** Coerce a string-shaped number env var into an actual number; empty or
  *  missing → the named default. Rejects non-finite results. */
 const numberWithDefault = (fallback: number) =>
-  z.preprocess(
-    (v) => (v === undefined || v === "" ? fallback : Number(v)),
-    z.number().finite(),
-  );
+  z.preprocess((v) => (v === undefined || v === "" ? fallback : Number(v)), z.number().finite());
 
 export const EnvSchema = z.object({
   // AWS / Bedrock — populated from Phase 2. Optional in Phase 0.
@@ -85,5 +83,9 @@ export type Env = z.infer<typeof EnvSchema>;
  * downstream by value. Never re-read `process.env` after this point.
  */
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
+  // get root dir from Next.js's env loader (it reads .env* files in the project root)
+  const projectDir = process.cwd();
+  loadEnvConfig(projectDir);
+  console.log(`Loaded .env* from ${projectDir}`);
   return EnvSchema.parse(source);
 }
