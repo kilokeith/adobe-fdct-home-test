@@ -52,6 +52,10 @@ const numberWithDefault = (fallback: number) =>
 export const EnvSchema = z.object({
   // AWS / Bedrock — populated from Phase 2. Optional in Phase 0.
   AWS_REGION: z.string().optional(),
+  /** Override region for S3 only. Falls back to AWS_REGION when unset.
+   *  Useful when the S3 bucket lives in a different region than Bedrock
+   *  or Cognito resources. */
+  S3_REGION: z.string().optional(),
   AWS_PROFILE: z.string().optional(),
   AWS_ACCESS_KEY_ID: z.string().optional(),
   AWS_SECRET_ACCESS_KEY: z.string().optional(),

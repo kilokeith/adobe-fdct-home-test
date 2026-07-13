@@ -19,7 +19,7 @@ One shared core, two entry points: a headless CLI and a Next.js web app.
 pnpm run cli -- generate --brief ./examples/brief.json --assets ./examples/assets --out ./out
 ```
 
-Outputs `out/<product>/<ratio>/<locale>.png` + `manifest.json` + `stats.json`.
+Outputs `out/<campaignId>/<product>/<ratio>/<locale>.png` + `manifest.json` + `stats.json`.
 
 ### Web app
 

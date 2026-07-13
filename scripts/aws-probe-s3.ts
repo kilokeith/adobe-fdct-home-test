@@ -34,7 +34,7 @@ function probeKey(prefix: string): string {
 
 async function main() {
   const env = loadProbeEnv();
-  const region = envRequire(env, "AWS_REGION");
+  const region = env.S3_REGION ?? envRequire(env, "AWS_REGION");
   const bucket = envRequire(env, "S3_BUCKET");
   const prefix = env.S3_PREFIX ?? "";
 

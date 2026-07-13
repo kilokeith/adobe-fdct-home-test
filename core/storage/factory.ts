@@ -61,7 +61,11 @@ export function makeStore(env: Env, scope: StoreScope): StorePair {
         "STORAGE_DRIVER=s3 requires S3_BUCKET to be set (and not the .env.example placeholder).",
       );
     }
-    const client = new S3Client({ region: env.AWS_REGION });
+    const region = env.S3_REGION ?? env.AWS_REGION;
+    // followRegionRedirects: if the bucket lives in a different region than
+    // AWS_REGION, the SDK will follow the 301 redirect automatically instead
+    // of surfacing "addressing endpoint" errors.
+    const client = new S3Client({ region, followRegionRedirects: true });
     // Global prefix (S3_PREFIX) + per-run prefix (from scope) + trailing slash.
     // Both the run scope and the assets scope live under the same global
     // prefix so a single bucket cleanly holds multiple environments (dev,

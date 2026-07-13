@@ -58,9 +58,50 @@ export async function GET(
   }
 
   // Replay finished run immediately so a page-refresh sees results.
+  // Emit all completed tile asset events first so the tile grid populates,
+  // then send the full { stats, heroes, copies } done payload matching the
+  // shape the live stream sends (fixing the previous stats-only shape).
   if (job.status === "done" && job.result) {
     const enc = new TextEncoder();
-    const body = enc.encode(`event: done\ndata: ${JSON.stringify(job.result.stats)}\n\n`);
+    const chunks: string[] = [];
+
+    for (const outcome of job.result.outcomes) {
+      if (outcome.status !== "completed") continue;
+      const qaPass =
+        !outcome.qaFlags ||
+        ((outcome.qaFlags.heroPalette?.onBrand !== false) &&
+          !outcome.qaFlags.prohibitedWords?.found);
+      chunks.push(
+        `event: asset\ndata: ${JSON.stringify({
+          product: outcome.product,
+          ratio: outcome.ratio,
+          locale: outcome.locale,
+          assetType: "tile",
+          status: "done",
+          url: `/api/campaigns/${id}/images/${slug(outcome.product)}/${outcome.ratio}/${outcome.locale}.png`,
+          qaPass,
+        })}\n\n`,
+      );
+    }
+
+    chunks.push(
+      `event: done\ndata: ${JSON.stringify({
+        stats: job.result.stats,
+        heroes: job.result.heroes.map((h) => ({
+          product: h.product,
+          qaFlag: h.qaFlag,
+        })),
+        copies: job.result.copies.map((c) => ({
+          product: c.product,
+          locale: c.locale,
+          headline: c.headline,
+          cta: c.cta,
+          qaFlag: c.qaFlag,
+        })),
+      })}\n\n`,
+    );
+
+    const body = enc.encode(chunks.join(""));
     return new Response(body, {
       headers: {
         "Content-Type": "text/event-stream",

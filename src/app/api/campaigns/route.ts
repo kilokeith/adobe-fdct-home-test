@@ -1,15 +1,17 @@
 /**
- * POST /api/campaigns — register a new campaign run.
+ * /api/campaigns
  *
- * Validates the brief, loads brand guidelines, calls loadRenderPack as a
- * compliance gate (fail fast here rather than mid-run), then registers the
- * job in the in-memory store and returns the campaignId immediately. The
- * actual pipeline runs are started lazily by the SSE route on first connect.
+ * POST — register a new campaign run (see inline comment).
+ * GET  — list all saved campaigns by reading manifest.json files from the
+ *        store. S3 driver: lists under S3_PREFIX then reads each manifest.
+ *        FS driver: returns [] (no global index on local disk in POC).
  *
- * WHY not start the run here: the POST response can't stream progress. The
- * client POSTs → gets back { campaignId } → navigates to the campaign page
- * → the SSE route starts the run and streams events. Decoupling POST (job
- * registration) from GET-events (run start) keeps the HTTP semantics clean.
+ * WHY not start the run in POST: the response can't stream progress. The
+ * client POSTs → gets { campaignId } → navigates → SSE route starts the run.
+ *
+ * WHY list reads manifests instead of a separate index: avoids a separate
+ * database. For the POC scale (tens of campaigns) scanning manifests is
+ * fast enough; at production scale swap in DynamoDB.
  */
 import path from "path";
 import fs from "fs";
@@ -68,10 +70,11 @@ export async function POST(req: NextRequest) {
   const env = loadEnv();
   const { image, copy } = makeProviders(env);
 
-  // For FS storage, scope the run to out/campaigns/<campaignId>.
-  // For S3 storage, makeStore maps the runScope string to a key prefix.
+  // runScope is the UUID itself — no path wrapping. For S3 this gives the
+  // clean key structure `${S3_PREFIX}${campaignId}/manifest.json`; for FS
+  // (dev fallback) it writes to `./${campaignId}/` at project root.
   const { store } = makeStore(env, {
-    runScope: `./out/campaigns/${campaignId}`,
+    runScope: campaignId,
     assetsScope: `./examples/assets`,
   });
 
@@ -89,4 +92,75 @@ export async function POST(req: NextRequest) {
   registerJob(campaignId, { brief, ctx, pack });
 
   return Response.json({ campaignId });
+}
+
+// ── GET /api/campaigns — list saved campaigns ────────────────────────────────
+
+export interface CampaignSummary {
+  campaignId: string;
+  campaignName: string;
+  createdAt: string;
+  variantsProduced: number;
+  brandCompliancePassRate: number;
+}
+
+export async function GET(): Promise<Response> {
+  const env = loadEnv();
+
+  // FS driver has no global directory index in the POC — return empty.
+  if (env.STORAGE_DRIVER !== "s3") {
+    return Response.json([]);
+  }
+
+  // Create a store scoped to "" under S3_PREFIX. `list("")` returns all keys
+  // under the prefix (e.g. campaigns/<id>/manifest.json) with the prefix
+  // stripped, so we see "<id>/manifest.json".
+  const { store } = makeStore(env, { runScope: "", assetsScope: "" });
+
+  let allKeys: string[];
+  try {
+    allKeys = await store.list("");
+  } catch {
+    return Response.json([]);
+  }
+
+  // Only top-level manifest files — key shape is exactly "<uuid>/manifest.json"
+  const manifestKeys = allKeys.filter(
+    (k) => k.endsWith("/manifest.json") && k.split("/").length === 2,
+  );
+
+  const summaries = await Promise.all(
+    manifestKeys.map(async (key): Promise<CampaignSummary | null> => {
+      try {
+        const bytes = await store.get(key);
+        if (!bytes) return null;
+        const manifest = JSON.parse(bytes.toString("utf-8")) as {
+          campaignId: string;
+          campaignName: string;
+          createdAt: string;
+        };
+        const statsKey = key.replace("manifest.json", "stats.json");
+        const statsBytes = await store.get(statsKey);
+        const stats = statsBytes
+          ? (JSON.parse(statsBytes.toString("utf-8")) as {
+              variantsProduced: number;
+              brandCompliancePassRate: number;
+            })
+          : null;
+        return {
+          campaignId: manifest.campaignId,
+          campaignName: manifest.campaignName,
+          createdAt: manifest.createdAt,
+          variantsProduced: stats?.variantsProduced ?? 0,
+          brandCompliancePassRate: stats?.brandCompliancePassRate ?? 0,
+        };
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  const valid = summaries.filter((s): s is CampaignSummary => s !== null);
+  valid.sort((a, b) => b.createdAt.localeCompare(a.createdAt)); // newest first
+  return Response.json(valid);
 }

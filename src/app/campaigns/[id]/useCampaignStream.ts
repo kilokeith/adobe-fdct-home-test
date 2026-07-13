@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { CampaignBrief } from "../../../../core/schema/campaign.schema";
 import type { HeroPaletteFlag } from "../../../../core/qa/hero-palette-check";
 import type { ProhibitedWordFlag } from "../../../../core/qa/prohibited-word-check";
 
@@ -63,14 +64,122 @@ export interface RunResult {
   copies: CopyQa[];
 }
 
+/** Shape returned by GET /api/campaigns/[id]/manifest */
+interface ManifestResponse {
+  brief: CampaignBrief;
+  outcomes: Array<{
+    product: string;
+    ratio: string;
+    locale: string;
+    status: "completed" | "failed";
+    url?: string;
+    headline?: string;
+    cta?: string;
+    error?: string;
+    qaFlags?: {
+      heroPalette?: HeroPaletteFlag;
+      prohibitedWords?: ProhibitedWordFlag;
+    };
+  }>;
+  heroes: HeroQa[];
+  copies: CopyQa[];
+  stats: RunResult["stats"] | null;
+}
+
 export function useCampaignStream(campaignId: string, enabled: boolean) {
   const [events, setEvents] = useState<Record<string, AssetEvent>>({});
   const [runResult, setRunResult] = useState<RunResult | null>(null);
+  const [brief, setBrief] = useState<CampaignBrief | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Guard against running the S3 manifest fetch more than once per mount.
+  const s3Tried = useRef(false);
 
+  // ── Hydrate from localStorage (and fall back to S3 manifest) ─────────────
   useEffect(() => {
-    if (!enabled) return;
+    s3Tried.current = false; // reset on campaignId change
+
+    // 1. Try localStorage (same-browser, same-session path).
+    const cachedEvents = localStorage.getItem(`campaign:${campaignId}`);
+    const cachedResult = localStorage.getItem(`campaign:${campaignId}:result`);
+    if (cachedEvents) setEvents(JSON.parse(cachedEvents));
+    if (cachedResult) setRunResult(JSON.parse(cachedResult));
+
+    // 2. If localStorage is empty, try the S3 manifest API. This handles
+    //    different devices, incognito, cleared storage, or server restarts.
+    if (!cachedEvents && !cachedResult && !s3Tried.current) {
+      s3Tried.current = true;
+      fetch(`/api/campaigns/${campaignId}/manifest`)
+        .then((r) => (r.ok ? (r.json() as Promise<ManifestResponse>) : null))
+        .then((data) => {
+          if (!data) return;
+
+          setBrief(data.brief);
+
+          // Build events map from the manifest outcomes.
+          const evts: Record<string, AssetEvent> = {};
+          for (const o of data.outcomes ?? []) {
+            const qaPass =
+              !o.qaFlags ||
+              ((o.qaFlags.heroPalette?.onBrand !== false) &&
+                !o.qaFlags.prohibitedWords?.found);
+            evts[`${o.product}/${o.ratio}/${o.locale}/tile`] = {
+              product: o.product,
+              ratio: o.ratio,
+              locale: o.locale,
+              assetType: "tile",
+              status: o.status === "completed" ? "done" : "error",
+              url: o.url,
+              error: o.error,
+              qaPass: o.status === "completed" ? qaPass : undefined,
+            };
+          }
+          // Add hero events (for the hero status row).
+          for (const h of data.heroes ?? []) {
+            evts[`${h.product}/hero`] = {
+              product: h.product,
+              assetType: "hero",
+              status: "done",
+              error:
+                h.qaFlag && !h.qaFlag.onBrand
+                  ? `hero palette drift: dominant rgb(${h.qaFlag.dominant.r},${h.qaFlag.dominant.g},${h.qaFlag.dominant.b}) ` +
+                    `${h.qaFlag.closestDistance} > tolerance ${h.qaFlag.threshold}`
+                  : undefined,
+            };
+          }
+          // Add copy events (for the per-locale copy status).
+          for (const c of data.copies ?? []) {
+            evts[`${c.product}/${c.locale}/copy`] = {
+              product: c.product,
+              locale: c.locale,
+              assetType: "copy",
+              status: "done",
+            };
+          }
+          setEvents(evts);
+
+          if (data.stats) {
+            setRunResult({
+              stats: data.stats,
+              heroes: data.heroes ?? [],
+              copies: data.copies ?? [],
+            });
+          }
+        })
+        .catch(() => {
+          // S3 may not be configured (FS dev mode) or campaign doesn't exist —
+          // silently ignore; the SSE path will handle live runs.
+        });
+    }
+  }, [campaignId]);
+
+  // ── SSE stream for live / in-progress runs ────────────────────────────────
+  useEffect(() => {
+    // Don't open SSE if the caller disabled it or if we already have a
+    // completed result (from localStorage or S3 manifest).
+    if (!enabled || runResult) return;
+
     const es = new EventSource(`/api/campaigns/${campaignId}/events`);
+
     // Event key shape per assetType — matches assetKey() in schema.
     const key = (e: AssetEvent) => {
       if (e.assetType === "hero") return `${e.product}/hero`;
@@ -99,15 +208,7 @@ export function useCampaignStream(campaignId: string, enabled: boolean) {
       es.close();
     });
     return () => es.close();
-  }, [campaignId, enabled]);
+  }, [campaignId, enabled, runResult]);
 
-  // on mount, hydrate from localStorage (working-state persistence)
-  useEffect(() => {
-    const cached = localStorage.getItem(`campaign:${campaignId}`);
-    if (cached) setEvents(JSON.parse(cached));
-    const cachedResult = localStorage.getItem(`campaign:${campaignId}:result`);
-    if (cachedResult) setRunResult(JSON.parse(cachedResult));
-  }, [campaignId]);
-
-  return { events, runResult, error };
+  return { events, runResult, brief, error };
 }

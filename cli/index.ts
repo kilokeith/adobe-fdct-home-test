@@ -14,6 +14,7 @@
  * users don't accidentally invoke a nonexistent default action.
  */
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { CampaignBriefSchema } from "../core/schema/campaign.schema";
@@ -64,10 +65,27 @@ async function main() {
   // One env read per process, validated + typed. See core/config/env.ts.
   const env = loadEnv();
   const { image, copy, mode: providerMode } = makeProviders(env);
+  // ── Campaign ID: generated up front so it can seed the output path ────
+  // The web API receives one from the client; the CLI invents a stable
+  // timestamp-based ID that is unique per invocation.
+  const campaignId = `run-${Date.now()}`;
+
   // Storage driver comes from env (STORAGE_DRIVER). CLI defaults to fs;
   // set STORAGE_DRIVER=s3 (with S3_BUCKET) to write to S3 instead.
+  //
+  // OUTPUT PATH STRUCTURE:
+  //   FS:  ./out/campaigns/<campaignId>/<product>/<ratio>/<locale>.png
+  //   S3:  <campaignId>/<product>/<ratio>/<locale>.png  (S3_PREFIX prepends "campaigns/")
+  //
+  // WHY injected here (not inside runCampaign): the store's runScope is
+  // set at construction time, before the pipeline runs. Generating the
+  // campaignId first lets both the store and the pipeline use the same id.
+  const cliStoreScope =
+    env.STORAGE_DRIVER === "s3"
+      ? campaignId
+      : join(values.out!, "campaigns", campaignId);
   const { store, mode: storageMode, describe: storageDescribe } = makeStore(env, {
-    runScope: values.out!,
+    runScope: cliStoreScope,
     assetsScope: values.assets!,
   });
 
@@ -83,7 +101,6 @@ async function main() {
     console.log(`  \x1b[2m(fake providers — no Bedrock calls)\x1b[0m`);
   }
   console.log(`  \x1b[2mstorage: ${storageMode} → ${storageDescribe}\x1b[0m\n`);
-  void storageMode; // referenced above; explicit to satisfy strict lint
 
   const result = await runCampaign(
     brief,
@@ -95,6 +112,7 @@ async function main() {
       tier: values.draft ? "draft" : "final",
       manualMinutesPerVariant: env.MANUAL_MINUTES_PER_VARIANT,
       concurrency: env.GEN_CONCURRENCY,
+      campaignId,
     },
     {
       // Event shape mirrors the three atomic units:
@@ -114,13 +132,13 @@ async function main() {
     },
   );
 
-  console.log(`\n✔ ${result.stats.variantsProduced} variants → ${values.out}`);
+  console.log(`\n✔ ${result.stats.variantsProduced} variants → ${cliStoreScope}`);
   console.log(
     `  cost/variant $${result.stats.costPerVariantUsd} · ` +
       `pass rate ${result.stats.brandCompliancePassRate}% · ` +
       `time saved ${result.stats.timeSavedMinutes} min`,
   );
-  console.log(`  manifest + stats written to ${values.out}/manifest.json\n`);
+  console.log(`  manifest + stats written → ${result.manifestPath}\n`);
 }
 
 main().catch((err) => {

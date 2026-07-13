@@ -9,7 +9,13 @@
  * backend is opaque to the browser. FsStore writes to the local filesystem
  * (not a public URL); S3Store writes to a private bucket. This route is the
  * uniform access point for both backends.
+ *
+ * COLD-LOAD PATH: if the in-memory job is gone (server restart) the store
+ * is reconstructed from env + campaignId so S3 tiles keep serving after a
+ * restart — the campaign's assets are still in the bucket.
  */
+import { loadEnv } from "../../../../../../../core/config/env";
+import { makeStore } from "../../../../../../../core/storage/factory";
 import { getJob } from "../../../../../lib/job-store";
 
 export async function GET(
@@ -17,18 +23,35 @@ export async function GET(
   { params }: { params: Promise<{ id: string; path: string[] }> },
 ) {
   const { id, path } = await params;
+  const key = path.join("/");
+
+  // Fast path: use the store already attached to the in-memory job.
   const job = getJob(id);
-  if (!job) {
-    return new Response("Campaign not found", { status: 404 });
+  if (job) {
+    const bytes = await job.ctx.store.get(key);
+    if (!bytes) {
+      return new Response("Asset not found", { status: 404 });
+    }
+    return new Response(new Uint8Array(bytes), {
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
   }
 
-  const key = path.join("/");
-  const bytes = await job.ctx.store.get(key);
+  // Cold path: job not in memory (server restart). Reconstruct the store
+  // from env — works for S3 (bucket still has the file); FS returns null
+  // since the local files may be gone.
+  const env = loadEnv();
+  const { store } = makeStore(env, {
+    runScope: id,
+    assetsScope: "./examples/assets",
+  });
+  const bytes = await store.get(key);
   if (!bytes) {
     return new Response("Asset not found", { status: 404 });
   }
-
-  // Wrap in Uint8Array — Response BodyInit accepts TypedArray but not Buffer.
   return new Response(new Uint8Array(bytes), {
     headers: {
       "Content-Type": "image/png",

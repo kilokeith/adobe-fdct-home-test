@@ -345,8 +345,12 @@ function ComplianceBreakdown({ runResult }: { runResult: RunResult }) {
 // ── Main component ────────────────────────────────────────────────────────────
 
 export function CampaignView({ id }: { id: string }) {
-  const [brief, setBrief] = useState<CampaignBrief | null>(null);
-  const { events: streamEvents, runResult, error: streamError } = useCampaignStream(id, true);
+  // localStorage brief (set when BriefForm navigates to this page).
+  const [localBrief, setLocalBrief] = useState<CampaignBrief | null>(null);
+  // `brief` from the S3 manifest load-back (used when localStorage is empty —
+  // different device, cleared storage, server restart).
+  const { events: streamEvents, runResult, brief: s3Brief, error: streamError } = useCampaignStream(id, true);
+  const brief = localBrief ?? s3Brief;
   const [localOverrides, setLocalOverrides] = useState<Record<string, AssetEvent>>({});
   const [regenState, setRegenState] = useState<Record<string, "loading" | "error">>({});
   const [saved, setSaved] = useState(false);
@@ -356,7 +360,7 @@ export function CampaignView({ id }: { id: string }) {
   const stats = runResult?.stats ?? null;
 
   useEffect(() => {
-    setBrief(loadCampaignBrief(id));
+    setLocalBrief(loadCampaignBrief(id));
   }, [id]);
 
   const tileCount = brief
@@ -568,10 +572,10 @@ export function CampaignView({ id }: { id: string }) {
       {/* ── Actions ──────────────────────────────────────────────────── */}
       <div className="flex gap-3 flex-wrap">
         <a
-          href="/campaigns/new"
+          href="/campaigns"
           className="px-4 py-2 text-sm border border-zinc-300 rounded-md hover:bg-zinc-50 transition-colors"
         >
-          ← New campaign
+          ← Campaigns
         </a>
         {stats && !saved && (
           <button
