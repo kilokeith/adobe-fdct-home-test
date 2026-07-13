@@ -8,15 +8,18 @@
  * (Phase 5) will call `generateAsset` for exactly one tile and swap that
  * result — the pipeline is defined once here; `runCampaign` is just a loop.
  *
- * PHASE 0 SCOPE:
- *   - No compositor: writes the raw provider bytes so the folder tree,
- *     progress events, manifest, and stats are all proven end-to-end BEFORE
- *     any pixel work (Phase 1) or Bedrock call (Phase 2).
- *   - Sequential execution: `ctx.concurrency` is accepted for signature
- *     stability but not honored yet — Phase 5 wires p-limit here without
- *     changing the surface.
- *   - Copy strings live in `manifest.json`, not as separate files: they are
- *     strings the compositor will burn onto the image in Phase 1.
+ * PHASE 2 SHAPE:
+ *   - Compositor is wired (Phase 1) and receives a validated RenderPack.
+ *   - Real Bedrock providers ship when configured; fakes remain the offline
+ *     fallback via `factory.ts`.
+ *   - QA on UNCONTROLLED inputs runs per tile: hero-palette drift on the raw
+ *     model image (before composite) and prohibited-word scan on generated
+ *     copy. Both are advisory — a flag lands on `TileOutcome.qaFlags` for
+ *     reviewer + regeneration, never fails the tile.
+ *   - Sequential execution: `ctx.concurrency` still accepted for signature
+ *     stability; Phase 5 wires p-limit without changing the surface.
+ *   - Copy strings live in `manifest.json` alongside the composited image,
+ *     not as separate files.
  *
  * DEFENSIBILITY: every branch, every default, every knob has a comment
  * explaining what it does and why. No hidden constants; no magic ordering.
@@ -31,10 +34,14 @@ import type { AssetStore } from "../storage/asset-store";
 import { computeStats, type AssetResult } from "../stats/metrics";
 import { loadRenderPack, type RenderPack } from "./render-pack";
 import { compositeMessage } from "./compositor";
+import { checkHeroPalette, type HeroPaletteFlag } from "../qa/hero-palette-check";
+import { checkProhibitedWords, type ProhibitedWordFlag } from "../qa/prohibited-word-check";
 
 // ── public types ─────────────────────────────────────────────────────────────
 
-export type ProgressStatus = "started" | "completed" | "reused" | "failed";
+/** `warned` = tile succeeded but QA flagged something (hero drift or a
+ *  prohibited word slipped past Claude). Not a failure; a signal for review. */
+export type ProgressStatus = "started" | "completed" | "reused" | "failed" | "warned";
 
 export interface ProgressEvent {
   product: string;
@@ -64,6 +71,17 @@ export interface RunContext {
   seed?: number;
 }
 
+/** Advisory QA signals from Phase 2 checks on uncontrolled model outputs.
+ *  Presence of any flag with `onBrand === false` / `found === true` means the
+ *  tile shipped but a reviewer should decide whether to regenerate. */
+export interface QaFlags {
+  /** Set when the raw model hero's dominant color is checked. `undefined`
+   *  if the check was skipped (e.g. image leg failed before QA ran). */
+  heroPalette?: HeroPaletteFlag;
+  /** Set when generated copy is scanned. `undefined` if copy leg failed. */
+  prohibitedWords?: ProhibitedWordFlag;
+}
+
 /** One (product, ratio, locale) result — one row in the manifest. */
 export interface TileOutcome {
   campaignId: string;
@@ -79,6 +97,8 @@ export interface TileOutcome {
   error?: string;
   /** Per-leg metric rows (image + copy). Fed to computeStats at the run level. */
   results: AssetResult[];
+  /** Advisory QA signals; absent when neither check fired. */
+  qaFlags?: QaFlags;
 }
 
 export interface CampaignRunResult {
@@ -120,6 +140,7 @@ export async function generateAsset(
   const results: AssetResult[] = [];
   const imageJob: AssetJob = { campaignId, product: product.name, ratio, locale, assetType: "image" };
   const copyJob: AssetJob = { campaignId, product: product.name, ratio, locale, assetType: "copy" };
+  const qaFlags: QaFlags = {};
 
   // Tracked so a failure gets labeled with the correct leg in the progress
   // stream instead of a generic "image" event.
@@ -146,13 +167,28 @@ export async function generateAsset(
       latencyMs: copy.latencyMs,
       costUsd: copy.costUsd,
     });
-    emit("copy", "completed", { latencyMs: copy.latencyMs });
+
+    // QA on generated copy — the prompt tells Claude not to use these words,
+    // but slips happen (idioms, cross-locale surprises). Advisory: surface a
+    // flag; never fail the tile.
+    qaFlags.prohibitedWords = checkProhibitedWords(
+      { headline: copy.headline, cta: copy.cta },
+      ctx.brand.prohibitedWords,
+    );
+    if (qaFlags.prohibitedWords.found) {
+      emit("copy", "warned", {
+        error: `prohibited words in copy: ${qaFlags.prohibitedWords.matches.join(", ")}`,
+      });
+    } else {
+      emit("copy", "completed", { latencyMs: copy.latencyMs });
+    }
 
     phase = "image";
     emit("image", "started");
     const image = await ctx.image.generate({
-      // Phase 2 will replace this with a proper prompt builder that mixes
-      // product description + brand voice + region cues.
+      // Phase 2+ can layer a richer prompt builder that mixes product
+      // description + brand voice + region cues; for now the product
+      // description IS the hero-scene brief.
       prompt: product.description,
       ratio,
       tier: ctx.tier,
@@ -165,6 +201,20 @@ export async function generateAsset(
       costUsd: image.costUsd,
     });
 
+    // QA on the RAW hero (before compositing overlays anything). This is
+    // the only artifact we don't control — the model may drift off-brand
+    // no matter how tight the prompt is. Advisory: surface a flag; the
+    // reviewer decides whether to regenerate.
+    qaFlags.heroPalette = await checkHeroPalette(image.image, ctx.brand);
+    if (!qaFlags.heroPalette.onBrand) {
+      emit("image", "warned", {
+        error:
+          `hero palette drift: dominant rgb(${qaFlags.heroPalette.dominant.r},` +
+          `${qaFlags.heroPalette.dominant.g},${qaFlags.heroPalette.dominant.b}) ` +
+          `${qaFlags.heroPalette.closestDistance} > tolerance ${qaFlags.heroPalette.threshold}`,
+      });
+    }
+
     // Composite the localized headline + CTA + logo onto the hero image.
     // The RenderPack was built and validated at run start, so a missing
     // logo or font would have failed the run before we got here.
@@ -175,7 +225,9 @@ export async function generateAsset(
       pack,
     });
     const written = await ctx.store.writeAsset(imageJob, composited);
-    emit("image", "completed", { latencyMs: image.latencyMs });
+    if (qaFlags.heroPalette.onBrand) {
+      emit("image", "completed", { latencyMs: image.latencyMs });
+    }
 
     return {
       campaignId,
@@ -189,6 +241,10 @@ export async function generateAsset(
       imageModel: image.model,
       copyModel: copy.model,
       results,
+      // Only include the QA block when SOMETHING fired — a clean tile keeps
+      // the manifest tidy. `results` is always present for stats reasons.
+      qaFlags:
+        qaFlags.heroPalette || qaFlags.prohibitedWords?.found ? qaFlags : undefined,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -201,6 +257,10 @@ export async function generateAsset(
       status: "failed",
       error: message,
       results,
+      // Preserve any QA flags that fired BEFORE the failure — e.g. copy
+      // succeeded with a prohibited-word flag, then image gen filtered.
+      qaFlags:
+        qaFlags.heroPalette || qaFlags.prohibitedWords?.found ? qaFlags : undefined,
     };
   }
 }

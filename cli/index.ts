@@ -63,13 +63,22 @@ async function main() {
 
   // One env read per process, validated + typed. See core/config/env.ts.
   const env = loadEnv();
-  const { image, copy } = makeProviders(env);
+  const { image, copy, mode } = makeProviders(env);
   const store = new FsStore(values.out!, values.assets!);
 
   console.log(
     `\n▶ ${brief.campaignName} — ${brief.products.length} products × ` +
-      `${brief.aspectRatios.length} ratios × ${brief.locales.length} locales\n`,
+      `${brief.aspectRatios.length} ratios × ${brief.locales.length} locales`,
   );
+  // Loud heads-up so an accidental $-charging run is impossible to miss.
+  // Fake mode says so; real mode names the models to avoid ambiguity.
+  if (mode === "real") {
+    console.log(
+      `  \x1b[33m⚠ real providers\x1b[0m — ${image.name} + ${copy.name}\n`,
+    );
+  } else {
+    console.log(`  \x1b[2m(fake providers — no Bedrock calls)\x1b[0m\n`);
+  }
 
   const result = await runCampaign(
     brief,
