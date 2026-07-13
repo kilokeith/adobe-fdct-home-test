@@ -38,3 +38,14 @@ body {
   color: var(--foreground);
   font-family: var(--font-sans), Arial, Helvetica, sans-serif;
 }
+
+/*
+ * Reusable form input style. Using a class rather than repeating the same
+ * six Tailwind utilities on every input — a defensible DRY call when the
+ * form has ~12 inputs that must all look identical.
+ */
+.field-input {
+  @apply w-full border border-zinc-300 rounded-md px-3 py-2 text-sm
+    focus:outline-none focus:ring-2 focus:ring-[#FA0C00] focus:border-transparent
+    placeholder:text-zinc-400 resize-none;
+}

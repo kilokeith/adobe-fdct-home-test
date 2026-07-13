@@ -10,6 +10,7 @@
     "cli": "tsx cli/index.ts",
     "typecheck": "tsc --noEmit",
     "probe:font": "tsx scripts/font-probe.ts",
+    "probe:crop-geometry": "tsx scripts/crop-geometry-probe.ts",
     "probe:bedrock-models": "tsx scripts/aws-probe-bedrock-models.ts",
     "probe:bedrock-image": "tsx scripts/aws-probe-bedrock-image.ts",
     "probe:bedrock-copy": "tsx scripts/aws-probe-bedrock-copy.ts",
@@ -17,9 +18,11 @@
     "probe:cognito": "tsx scripts/aws-probe-cognito.ts"
   },
   "dependencies": {
+    "@aws-amplify/ui-react": "^6.15.4",
     "@aws-sdk/client-bedrock-runtime": "^3.658.0",
     "@aws-sdk/client-s3": "^3.1085.0",
     "@next/env": "^16.2.10",
+    "aws-amplify": "^6.18.0",
     "next": "16.2.10",
     "react": "19.2.4",
     "react-dom": "19.2.4",

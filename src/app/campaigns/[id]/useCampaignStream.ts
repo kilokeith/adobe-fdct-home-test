@@ -3,9 +3,13 @@ import { useEffect, useState } from "react";
 
 export interface AssetEvent {
   product: string;
-  ratio: string;
-  locale: string;
-  assetType: "image" | "copy";
+  // Present on `tile` events. Absent on `hero` (per product) and `copy`
+  // (per product+locale — no ratio). Matches ProgressEvent in
+  // core/pipeline/run-campaign.ts.
+  ratio?: string;
+  // Present on `copy` and `tile` events; absent on `hero`.
+  locale?: string;
+  assetType: "hero" | "copy" | "tile";
   status: "queued" | "running" | "done" | "error";
   url?: string;
   error?: string;
@@ -19,7 +23,12 @@ export function useCampaignStream(campaignId: string, enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     const es = new EventSource(`/api/campaigns/${campaignId}/events`);
-    const key = (e: AssetEvent) => `${e.product}/${e.ratio}/${e.locale}/${e.assetType}`;
+    // Event key shape per assetType — matches assetKey() in schema.
+    const key = (e: AssetEvent) => {
+      if (e.assetType === "hero") return `${e.product}/hero`;
+      if (e.assetType === "copy") return `${e.product}/${e.locale}/copy`;
+      return `${e.product}/${e.ratio}/${e.locale}/tile`;
+    };
 
     es.addEventListener("asset", (m) => {
       const e: AssetEvent = JSON.parse((m as MessageEvent).data);
