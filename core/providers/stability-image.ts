@@ -3,10 +3,14 @@
  * behind the same `ImageProvider` interface the pipeline consumes.
  *
  * Two Bedrock model IDs, one class: the caller picks tier via `req.tier`.
- * Both models share the SAME modern request/response shape, so tier selection
- * is a one-line difference. If SD3.5 Large gains features the Core model
- * doesn't have, they'd branch here — but for our text-to-image + native
- * aspect ratio needs, they're symmetric.
+ * Both models share the SAME modern request/response shape, so tier
+ * selection is a one-line difference.
+ *
+ * PIPELINE USAGE (Phase 2 architecture): the pipeline calls this provider
+ * ONCE per product with `ratio: "9:16"` — one large tall hero which
+ * `core/pipeline/crop.ts` then derives the other two ratios from. This
+ * provider still accepts any ratio via the interface; the choice to only
+ * ask for 9:16 lives in `run-campaign.ts`.
  *
  * WHY the MODERN body shape (`prompt` + `aspect_ratio`) and NOT the legacy
  * SDXL `text_prompts: [{ text, weight }]` shape: the SD3 series was designed

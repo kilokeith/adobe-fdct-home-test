@@ -118,14 +118,16 @@ export async function GET(
               if (e.ratio) clientEvent.ratio = e.ratio;
               if (e.error) clientEvent.error = e.error;
 
-              // Attach the image URL for completed tiles so the grid can
-              // show the composited PNG immediately. Key matches writeAsset's
-              // canonical path: <slug(product)>/<ratio>/<locale>.png.
+              // Attach URL + compliance signal for completed/warned tiles.
+              // qaPass comes from the core pipeline's ProgressEvent — it
+              // reflects the hero palette check on the model's uncontrolled
+              // output. We don't re-check our own compositor output here.
               if (
                 e.assetType === "tile" &&
                 (e.status === "completed" || e.status === "warned")
               ) {
                 clientEvent.url = `/api/campaigns/${id}/images/${slug(e.product)}/${e.ratio}/${e.locale}.png`;
+                if (e.qaPass !== undefined) clientEvent.qaPass = e.qaPass;
               }
 
               send("asset", clientEvent);
@@ -141,7 +143,25 @@ export async function GET(
           copyBundles: result.copyBundles,
         });
 
-        send("done", result.stats);
+        // Enrich the done payload with per-hero palette results and per-copy
+        // prohibited-word results so the dashboard can render a compliance
+        // breakdown without a separate fetch. stats.pipelineMinutes is
+        // exported so the client can recompute time-saved live with the
+        // manual-baseline slider.
+        send("done", {
+          stats: result.stats,
+          heroes: result.heroes.map((h) => ({
+            product: h.product,
+            qaFlag: h.qaFlag,
+          })),
+          copies: result.copies.map((c) => ({
+            product: c.product,
+            locale: c.locale,
+            headline: c.headline,
+            cta: c.cta,
+            qaFlag: c.qaFlag,
+          })),
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         updateJob(id, { status: "error", error: message });

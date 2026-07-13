@@ -20,7 +20,7 @@ import { CampaignBriefSchema } from "../core/schema/campaign.schema";
 import { BrandGuidelinesSchema } from "../core/schema/brand-guidelines.schema";
 import { runCampaign } from "../core/pipeline/run-campaign";
 import { makeProviders } from "../core/providers/factory";
-import { FsStore } from "../core/storage/fs-store";
+import { makeStore } from "../core/storage/factory";
 import { loadEnv } from "../core/config/env";
 
 async function main() {
@@ -63,22 +63,27 @@ async function main() {
 
   // One env read per process, validated + typed. See core/config/env.ts.
   const env = loadEnv();
-  const { image, copy, mode } = makeProviders(env);
-  const store = new FsStore(values.out!, values.assets!);
+  const { image, copy, mode: providerMode } = makeProviders(env);
+  // Storage driver comes from env (STORAGE_DRIVER). CLI defaults to fs;
+  // set STORAGE_DRIVER=s3 (with S3_BUCKET) to write to S3 instead.
+  const { store, mode: storageMode, describe: storageDescribe } = makeStore(env, {
+    runScope: values.out!,
+    assetsScope: values.assets!,
+  });
 
   console.log(
     `\n▶ ${brief.campaignName} — ${brief.products.length} products × ` +
       `${brief.aspectRatios.length} ratios × ${brief.locales.length} locales`,
   );
-  // Loud heads-up so an accidental $-charging run is impossible to miss.
-  // Fake mode says so; real mode names the models to avoid ambiguity.
-  if (mode === "real") {
-    console.log(
-      `  \x1b[33m⚠ real providers\x1b[0m — ${image.name} + ${copy.name}\n`,
-    );
+  // Loud heads-up so an accidental $-charging or wrong-bucket run is
+  // impossible to miss. Providers first, storage second.
+  if (providerMode === "real") {
+    console.log(`  \x1b[33m⚠ real providers\x1b[0m — ${image.name} + ${copy.name}`);
   } else {
-    console.log(`  \x1b[2m(fake providers — no Bedrock calls)\x1b[0m\n`);
+    console.log(`  \x1b[2m(fake providers — no Bedrock calls)\x1b[0m`);
   }
+  console.log(`  \x1b[2mstorage: ${storageMode} → ${storageDescribe}\x1b[0m\n`);
+  void storageMode; // referenced above; explicit to satisfy strict lint
 
   const result = await runCampaign(
     brief,
@@ -92,11 +97,20 @@ async function main() {
       concurrency: env.GEN_CONCURRENCY,
     },
     {
-      onProgress: (e) =>
+      // Event shape mirrors the three atomic units:
+      //   hero → per product; copy → per (product, locale); tile → per (product, ratio, locale).
+      onProgress: (e) => {
+        const label =
+          e.assetType === "hero"
+            ? `${e.product}/hero`
+            : e.assetType === "copy"
+              ? `${e.product}/${e.locale}/copy`
+              : `${e.product}/${e.ratio}/${e.locale}/tile`;
         console.log(
-          `  [${e.status.padEnd(9)}] ${e.product}/${e.ratio}/${e.locale}/${e.assetType}` +
+          `  [${e.status.padEnd(9)}] ${label}` +
             (e.error ? `  ⚠ ${e.error}` : ""),
-        ),
+        );
+      },
     },
   );
 

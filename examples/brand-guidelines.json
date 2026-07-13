@@ -7,8 +7,8 @@
     "tolerance": 40
   },
   "fonts": {
-    "headline": "Inter",
-    "body": "Inter"
+    "headline": "Adobe Clean",
+    "body": "Adobe Clean"
   },
   "logo": {
     "path": "./examples/assets/adobe-logo.svg",

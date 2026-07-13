@@ -16,7 +16,7 @@ One shared core, two entry points: a headless CLI and a Next.js web app.
 ### CLI (this is the assignment's core, standalone)
 
 ```
-npm run cli -- generate --brief ./examples/brief.json --assets ./examples/assets --out ./out
+pnpm run cli -- generate --brief ./examples/brief.json --assets ./examples/assets --out ./out
 ```
 
 Outputs `out/<product>/<ratio>/<locale>.png` + `manifest.json` + `stats.json`.
@@ -24,7 +24,7 @@ Outputs `out/<product>/<ratio>/<locale>.png` + `manifest.json` + `stats.json`.
 ### Web app
 
 ```
-npm run dev   # sign in via Cognito, build/upload a brief, generate, fine-tune, view dashboard
+pnpm run dev   # sign in via Cognito, build/upload a brief, generate, fine-tune, view dashboard
 ```
 
 ## Example input / output
@@ -36,26 +36,111 @@ npm run dev   # sign in via Cognito, build/upload a brief, generate, fine-tune, 
 - **One core, two adapters.** `/core` has zero framework imports; `/cli` and
   `/app` both consume it. This is why the same engine backs both.
 - **Stability SD3.5 Large (not Nova Canvas).** Nova Canvas/Titan are Bedrock
-  _legacy_ (EOL 2026-09-30); AWS names Stability as the successor. SD3.5 Large
-  also gives native `aspect_ratio` for our 3 formats. Provider is swappable in one file.
-- **Claude Haiku 4.5 for copy**, generated as strings per locale.
-- **Text via Sharp, not the image model.** Pixel-perfect, on-brand, localizable;
-  avoids garbled model-rendered text.
-- **Atomic per-asset jobs** enable isolated Regenerate + parallelism (p-limit).
-- **localStorage for working state; S3 for uploads + finalized campaigns.**
+  _legacy_ (EOL 2026-09-30); AWS names Stability as the successor. Provider
+  is swappable in one file.
+- **One WIDE 16:9 hero per product, cropped to 1:1 and 9:16.** Locale is a
+  copy concern, not an imagery concern — the same product should look
+  identical across all its ratios and locales. The pipeline generates a
+  single wide hero per product and derives the other two ratios via a
+  deterministic focal-point crop (`.extract()` at a known left offset;
+  full source height retained). Image call count = product count, not
+  `products × ratios × locales`. For the sample 2-product brief that's
+  2 Stability calls total (~$0.13) instead of 18 (~$1.17). Because every
+  target crop is horizontal, vertical extent is never trimmed — a full-
+  height product survives every ratio. The 9:16 crop is upsampled ~2.5×;
+  1:1 and 16:9 upsample ~1.4×. Alternative considered: per-ratio native
+  generation via `aspect_ratio` (kept in reserve if the crop clips on
+  real photography). Prior iterations used tall (9:16) then square (1:1)
+  sources; both sliced the subject in at least one direction. Only wide-
+  source geometry preserves a full-height subject across all ratios.
+- **Deterministic focal-point crop, not attention gravity.** The hero
+  prompt promises the model will place the product at a KNOWN horizontal
+  focal point (~20% from left) with a bounded horizontal width. The crop
+  code assumes the promise and extracts accordingly. Naming the coupling
+  explicitly (`PRODUCT_FOCAL_FRACTION_X` / `MAX_PRODUCT_WIDTH_FRACTION`)
+  beats saliency guessing — attention gravity locks on the wrong region
+  when a product photo has strong highlights or reflections.
+- **Per-ratio crop policy.** The 1:1 crop is product-anchored (uses the
+  product focal x). The 9:16 crop is HORIZONTALLY CENTERED on the source
+  — a portrait/Stories tile reads better with balanced framing, even at
+  the cost of the product possibly sitting near the crop's edge or off-
+  frame. That's an intentional editorial choice, documented in
+  `crop.ts::CROP_FOCAL_X_FOR_RATIO`. If your brand needs the product in
+  every ratio, move the source focal closer to 0.35 and revisit.
+- **Crop-friendly hero prompt.** `core/pipeline/hero-prompt.ts` appends
+  structured composition rules: subject at full vertical height (~90%),
+  horizontal center at ~20% from left, product width ≤ ~25%, right side
+  clean background (natural copy-overlay space), no burned-in text/logos.
+- **Claude Haiku 4.5 for copy**, one call per (product × LOCALE) — NOT
+  per ratio. Copy is CONTENT (product × audience × language); aspect
+  ratio only affects placement, not what the strings say. One call
+  produces text that the compositor lands on all three ratio crops for
+  that (product, locale) pair. For the sample brief that's 6 copy
+  calls, not 18 — 3× spend reduction plus brand-consistency guarantee.
+  Strict-JSON output enforced via assistant-prefill (`{"headline": "`)
+  so the model can't wrap output in markdown code fences.
+- **Text via Sharp, not the image model.** Pixel-perfect, on-brand,
+  localizable; avoids garbled model-rendered text. The compositor's
+  per-ratio layout (top vs. bottom text zone, font sizing, safe zones)
+  is genuinely ratio-specific — only the STRINGS are shared across
+  ratios, never the composition.
+- **Three atomic units.** HERO per product; COPY per (product,
+  locale); TILE per (product, ratio, locale). Each is independently
+  addressable + re-runnable. Regenerate a hero → cascade 9 tiles.
+  Regenerate a copy → cascade 3 tiles for that (product, locale).
+  Regenerate a tile alone → just re-composite (rare; composition is
+  deterministic).
+- **Compliance-by-construction.** A `RenderPack` preflight opens the logo
+  file and required font weights at run start; a missing input fails the
+  run at the boundary, so no code path can produce a "post" without the
+  brand mark. Pixel-QA is reserved for the one artifact we don't control:
+  the model hero.
+- **Storage behind an interface, backends chosen by env.** `AssetStore`
+  is the pipeline's only I/O seam. Two implementations —
+  `FsStore` (CLI default) and `S3Store` (web app / opt-in via
+  `STORAGE_DRIVER=s3 S3_BUCKET=…`). Same interface, same output tree
+  (`<product>/<ratio>/<locale>.png`) mirrored into either a directory or
+  an S3 key prefix. The pipeline never imports `node:fs` or the AWS SDK
+  directly — that's why `/core` stays framework-free.
+- **Asset REUSE.** Before calling the image provider, the pipeline asks
+  the store if there's an existing input hero for this product. Match
+  by explicit `assetHint` in the brief, or fall back to
+  `<slug(product.name)>.{png,jpg,jpeg,webp}` in the assets scope. A hit
+  skips Bedrock entirely (cost = 0, latency ~0), runs the same crop +
+  compositor + QA pass, and marks `reused: true` in the manifest.
+  `stats.json` reports `heroImagesGenerated` vs `heroImagesReused` so
+  the reuse rate is directly countable. Reused inputs whose composition
+  doesn't match the wide-16:9 contract may produce imperfect crops —
+  documented tradeoff; the user's request to reuse wins.
+- **`manifest.json` + `stats.json` per run.** Manifest records the
+  brief, every hero (with `reused` / `model` / `latencyMs` / `costUsd` /
+  `qaFlag`), and every tile (with `headline` / `cta` / `location` /
+  `heroModel` / `copyModel` / `qaFlags`). Stats aggregates run-level
+  numbers. Together they make finalized campaigns revisitable — same
+  data on FS or in S3.
+- **`localStorage` for working state; S3 for uploads + finalized campaigns.**
 - **Rule-based region→locale suggestions** (deterministic, defensible).
 
 ## Success metrics (dashboard)
 
 variants produced · time saved vs. manual baseline · cost per variant ·
-brand-compliance pass rate · generation latency p50/p95. All from real run data;
-`manualMinutesPerVariant` is a stated, adjustable assumption.
+brand-compliance pass rate · hero-generation latency p50/p95. All from real
+run data; `manualMinutesPerVariant` is a stated, adjustable assumption.
+Latency percentiles measure the HERO calls (the expensive, user-visible
+operation); copy calls are sub-second and drown that signal.
 
 ## Assumptions & limitations
 
 - In-memory job state is lost on server restart (prod: DynamoDB / durable queue).
 - localStorage is per-browser, unsynced across devices (prod: server session).
-- Finalized-campaign JSON in S3 is single-writer, last-write-wins (prod: conditional writes).
+- Finalized-campaign JSON in S3 is single-writer, last-write-wins — two
+  concurrent runs writing to the same run prefix would clobber. Prod
+  upgrade: conditional writes (`If-None-Match` on PUT, or a DynamoDB
+  record with optimistic concurrency).
+- Asset reuse trusts the input's composition. A photograph that doesn't
+  follow the wide-16:9 contract (product at ~20% x, full height, ≤~28%
+  wide) may produce imperfect 9:16 or 1:1 crops. The pipeline doesn't
+  reject or re-frame reused inputs — the user asked for them to be used.
 - `manualMinutesPerVariant` is an assumption, not measured data.
 - Copy quality in languages I don't speak can't be fully QA'd → human-in-the-loop is the real answer.
 - Concurrency is in-process (prod: persistent worker + SQS).

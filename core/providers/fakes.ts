@@ -1,8 +1,15 @@
 /**
- * Fake providers for Phase 0/1 — let the ENTIRE pipeline, CLI, folder output,
- * and compositing be built and verified before any Bedrock call or AWS auth.
- * When Phase 2 swaps in real providers behind the same interfaces, any breakage
- * is provably in the provider, not the pipeline. Deliberate, not lazy.
+ * Fake providers — deterministic offline fallback + CI shim.
+ *
+ * PIPELINE USAGE (Phase 2 architecture): the pipeline calls `FakeImageProvider`
+ * ONCE per product with `ratio: "9:16"`, then crops to other ratios via
+ * `core/pipeline/crop.ts`. Fakes still accept any ratio via the interface so
+ * tests that want to bypass the crop step can request a ratio directly.
+ *
+ * WHY solid-color output (not e.g. procedural gradients): the fake output is
+ * DELIBERATELY visually obvious as fake — a flat blue-gray rectangle is
+ * impossible to mistake for a real product hero. It's a "this ran without
+ * Bedrock" tell you can spot from across the room.
  */
 import sharp from "sharp";
 import { ImageProvider, ImageGenRequest, ImageGenResult } from "./image-provider";

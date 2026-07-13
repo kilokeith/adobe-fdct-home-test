@@ -1,5 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
+import type { HeroPaletteFlag } from "../../../../core/qa/hero-palette-check";
+import type { ProhibitedWordFlag } from "../../../../core/qa/prohibited-word-check";
 
 export interface AssetEvent {
   product: string;
@@ -13,11 +15,57 @@ export interface AssetEvent {
   status: "queued" | "running" | "done" | "error";
   url?: string;
   error?: string;
+  /**
+   * Brand-compliance result for tile events only.
+   * `true` = hero palette on-brand AND no prohibited words in copy.
+   * `false` = at least one check flagged.
+   * `undefined` = tile failed before QA could run (upstream error).
+   *
+   * WHY only for tiles: tiles are the DELIVERED OUTPUT. Heroes and copies
+   * are intermediate assets; their individual QA flags flow into `runResult`
+   * for the compliance breakdown panel.
+   */
+  qaPass?: boolean;
+}
+
+/** Per-hero palette result for the compliance breakdown panel. */
+export interface HeroQa {
+  product: string;
+  qaFlag?: HeroPaletteFlag;
+}
+
+/** Per-(product,locale) copy result for the compliance breakdown panel. */
+export interface CopyQa {
+  product: string;
+  locale: string;
+  headline?: string;
+  cta?: string;
+  qaFlag?: ProhibitedWordFlag;
+}
+
+/** The enriched payload sent in the `done` SSE event. */
+export interface RunResult {
+  stats: {
+    variantsProduced: number;
+    costPerVariantUsd: number;
+    totalCostUsd: number;
+    timeSavedMinutes: number;
+    timeReductionPct: number;
+    brandCompliancePassRate: number;
+    heroLatencyP50Ms: number;
+    heroLatencyP95Ms: number;
+    pipelineMinutes: number;
+    apiCalls: number;
+    heroImagesGenerated: number;
+    heroImagesReused: number;
+  };
+  heroes: HeroQa[];
+  copies: CopyQa[];
 }
 
 export function useCampaignStream(campaignId: string, enabled: boolean) {
   const [events, setEvents] = useState<Record<string, AssetEvent>>({});
-  const [stats, setStats] = useState<any>(null);
+  const [runResult, setRunResult] = useState<RunResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -40,7 +88,9 @@ export function useCampaignStream(campaignId: string, enabled: boolean) {
       });
     });
     es.addEventListener("done", (m) => {
-      setStats(JSON.parse((m as MessageEvent).data));
+      const payload: RunResult = JSON.parse((m as MessageEvent).data);
+      setRunResult(payload);
+      localStorage.setItem(`campaign:${campaignId}:result`, JSON.stringify(payload));
       es.close();
     });
     es.addEventListener("error", (m) => {
@@ -55,7 +105,9 @@ export function useCampaignStream(campaignId: string, enabled: boolean) {
   useEffect(() => {
     const cached = localStorage.getItem(`campaign:${campaignId}`);
     if (cached) setEvents(JSON.parse(cached));
+    const cachedResult = localStorage.getItem(`campaign:${campaignId}:result`);
+    if (cachedResult) setRunResult(JSON.parse(cachedResult));
   }, [campaignId]);
 
-  return { events, stats, error };
+  return { events, runResult, error };
 }

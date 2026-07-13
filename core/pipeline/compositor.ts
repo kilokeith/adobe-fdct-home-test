@@ -1,6 +1,13 @@
 /**
- * Sharp text + logo compositor. Turns a hero image + copy strings into a
- * finished, on-brand social post, per aspect ratio.
+ * Sharp text + logo compositor. Turns a pre-cropped ratio-sized image + copy
+ * strings into a finished, on-brand social post.
+ *
+ * INPUT CONTRACT: `baseImage` MUST already be at `RATIO_DIMS[ratio]` pixel
+ * dimensions. Cropping-with-salience is `crop.ts`'s job, not this file's —
+ * the compositor throws with an explicit "expected NxM, got PxQ" if the
+ * contract is violated. This clean seam means the crop strategy (attention,
+ * entropy, or something smarter later) can evolve without touching text
+ * placement math.
  *
  * WHY SVG-as-overlay: Sharp has no native text drawing; the standard,
  * supported approach is to render an SVG `<text>` layer and `.composite()`
@@ -174,10 +181,14 @@ function buildSvg(opts: OverlayOpts): Buffer {
 }
 
 /**
- * Composite the campaign message + brand logo onto a hero image, per ratio.
- * Requires a fully-loaded `RenderPack` — the compiler and the type system
- * (not a runtime `if`) enforce that no code path can call this without the
- * brand pack in hand. That's the compliance-by-construction guarantee.
+ * Composite the campaign message + brand logo onto a pre-cropped hero.
+ *
+ * PRECONDITION: `baseImage` must already be at `RATIO_DIMS[opts.ratio]`
+ * dimensions. The pipeline calls `crop.ts::cropToRatio` first; the
+ * dimension check here catches any caller that skips that step. Requires
+ * a fully-loaded `RenderPack` — the compiler and the type system (not a
+ * runtime `if`) enforce that no code path can call this without the brand
+ * pack in hand. That's the compliance-by-construction guarantee.
  */
 export async function compositeMessage(
   baseImage: Buffer,
@@ -187,12 +198,16 @@ export async function compositeMessage(
   const { w, h } = RATIO_DIMS[opts.ratio];
   const { pack } = opts;
 
-  // Fit the hero to canvas. `position: "attention"` uses Sharp's smart-crop
-  // toward the most salient region — better than a naive centered crop when
-  // the model puts the product off-center.
-  const base = await sharp(baseImage)
-    .resize(w, h, { fit: "cover", position: "attention" })
-    .toBuffer();
+  // Contract check — reject wrong-sized input loudly rather than silently
+  // squishing. Precise error message so a broken caller is immediately
+  // diagnosable instead of producing off-aspect artifacts.
+  const meta = await sharp(baseImage).metadata();
+  if (meta.width !== w || meta.height !== h) {
+    throw new Error(
+      `compositor: expected ${w}×${h} for ratio ${opts.ratio}, got ${meta.width}×${meta.height}. ` +
+        `Call crop.ts::cropToRatio() before compositing.`,
+    );
+  }
 
   // Deterministic logo placement.
   const short = Math.min(w, h);
@@ -209,7 +224,7 @@ export async function compositeMessage(
   const logoTop = corner === "top-right" ? safe : h - safe - logoW;
 
   const svg = buildSvg(opts);
-  return sharp(base)
+  return sharp(baseImage)
     .composite([
       { input: svg, top: 0, left: 0 },
       { input: logoBuf, top: logoTop, left: logoLeft },

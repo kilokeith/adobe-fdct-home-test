@@ -93,6 +93,18 @@ export interface ProgressEvent {
   status: ProgressStatus;
   error?: string;
   latencyMs?: number;
+  /**
+   * Brand-compliance result for tile events (absent on hero and copy events,
+   * which don't produce a composited output). `true` = passed the hero
+   * palette check; `false` = flagged for drift; `undefined` = tile failed
+   * before QA could run (upstream hero/copy error).
+   *
+   * WHY only the palette check here: the compositor GUARANTEES logo, scrim,
+   * and text placement — checking our own deterministic output would be
+   * theater. The palette check is meaningful because we check the model's
+   * uncontrolled output (the raw hero image) where drift actually occurs.
+   */
+  qaPass?: boolean;
 }
 
 export interface RunHooks {
@@ -553,7 +565,14 @@ export async function generateTile(
       pack,
     });
     const written = await ctx.store.writeAsset(tileJob, composited);
-    emit("completed");
+    // qaPass reflects the hero palette check — the only uncontrolled input.
+    // The compositor's logo/scrim/text is guaranteed-by-construction so we
+    // don't re-check our own deterministic output here.
+    const qaPass =
+      !qaFlags.heroPalette || qaFlags.heroPalette.onBrand
+        ? !qaFlags.prohibitedWords?.found
+        : false;
+    emit(qaPass ? "completed" : "warned", { qaPass });
 
     return {
       campaignId,

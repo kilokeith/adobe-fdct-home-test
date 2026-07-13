@@ -1,22 +1,29 @@
 "use client";
 /**
- * Campaign results view.
+ * Campaign results view — Phase 6.
  *
- * Opens an SSE connection to /api/campaigns/[id]/events on mount and
- * renders a live-updating grid of tiles as each asset completes.
+ * Three panels:
+ *   1. Live tile grid — streams per-asset status via SSE, shows composited
+ *      images as they complete, with a QA badge per tile.
+ *   2. Insights dashboard — five real-data metric tiles once the run is done,
+ *      plus a manual-baseline slider that recomputes time-saved live.
+ *   3. Compliance breakdown — per-hero palette check results and per-copy
+ *      prohibited-word scan results.
  *
- * Grid layout: product → locale row → three ratio tiles side-by-side.
- * Regenerate buttons:
- *   - "Regenerate hero" per product: re-runs hero, cascades ALL ratios × ALL
- *     locales for that product (as required by the architecture invariant).
- *   - "Regenerate copy" per (product, locale): re-runs copy, cascades ALL
- *     ratios for that pair.
- * Both are blocking calls that update local event state on response.
+ * COMPLIANCE DESIGN NOTE: we check the model's UNCONTROLLED output (the raw
+ * hero image, via Sharp dominant-color analysis). We do NOT re-check our own
+ * compositor output — logo presence, scrim, and text layout are
+ * guaranteed-by-construction by the render-pack gate that fires before any
+ * Bedrock call. Checking our own deterministic output would be theater.
+ *
+ * SLIDER NOTE: manualMinutesPerVariant is a STATED ASSUMPTION, not measured
+ * data. The slider makes that visible and adjustable so the ROI claim is
+ * defensible — "change this baseline and see what the math produces."
  */
 import { useEffect, useState } from "react";
 import { loadCampaignBrief } from "@/lib/brief-storage";
 import type { CampaignBrief } from "../../../../core/schema/campaign.schema";
-import { useCampaignStream, type AssetEvent } from "./useCampaignStream";
+import { useCampaignStream, type AssetEvent, type RunResult } from "./useCampaignStream";
 
 // ── Label maps ───────────────────────────────────────────────────────────────
 
@@ -33,19 +40,36 @@ const RATIO_LABELS: Record<string, string> = {
   "16:9": "16:9",
 };
 
-// ── Tile key helpers (mirror useCampaignStream's key shape) ──────────────────
+// ── Event key helpers (mirror useCampaignStream) ─────────────────────────────
 
-function heroKey(product: string) {
-  return `${product}/hero`;
+function tileKey(product: string, ratio: string, locale: string) {
+  return `${product}/${ratio}/${locale}/tile`;
 }
 function copyKey(product: string, locale: string) {
   return `${product}/${locale}/copy`;
 }
-function tileKey(product: string, ratio: string, locale: string) {
-  return `${product}/${ratio}/${locale}/tile`;
+function heroKey(product: string) {
+  return `${product}/hero`;
 }
 
-// ── Sub-components ───────────────────────────────────────────────────────────
+// ── QA badge ─────────────────────────────────────────────────────────────────
+
+function QaBadge({ qaPass }: { qaPass: boolean | undefined }) {
+  if (qaPass === undefined) return null;
+  if (qaPass)
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+        ✓ on-brand
+      </span>
+    );
+  return (
+    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+      ⚑ flagged
+    </span>
+  );
+}
+
+// ── Status dot ───────────────────────────────────────────────────────────────
 
 function StatusDot({ status }: { status: AssetEvent["status"] | undefined }) {
   if (!status || status === "queued")
@@ -57,28 +81,23 @@ function StatusDot({ status }: { status: AssetEvent["status"] | undefined }) {
   return <span className="w-2 h-2 rounded-full bg-red-500 inline-block" />;
 }
 
-function TileCard({
-  event,
-  ratio,
-}: {
-  event: AssetEvent | undefined;
-  ratio: string;
-}) {
+// ── Tile card ─────────────────────────────────────────────────────────────────
+
+function TileCard({ event, ratio }: { event: AssetEvent | undefined; ratio: string }) {
   const status = event?.status;
   return (
     <div className="flex flex-col gap-1.5">
-      <div className="flex items-center gap-1.5">
-        <StatusDot status={status} />
-        <span className="text-xs text-zinc-500">{RATIO_LABELS[ratio] ?? ratio}</span>
+      <div className="flex items-center justify-between gap-1">
+        <div className="flex items-center gap-1.5">
+          <StatusDot status={status} />
+          <span className="text-xs text-zinc-500">{RATIO_LABELS[ratio] ?? ratio}</span>
+        </div>
+        {event && <QaBadge qaPass={event.qaPass} />}
       </div>
-      <div className="border border-zinc-200 rounded-md overflow-hidden bg-zinc-50 aspect-video flex items-center justify-center relative">
+      <div className="border border-zinc-200 rounded-md overflow-hidden bg-zinc-50 aspect-video flex items-center justify-center">
         {event?.url ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={event.url}
-            alt={`${ratio} tile`}
-            className="w-full h-full object-contain"
-          />
+          <img src={event.url} alt={`${ratio} tile`} className="w-full h-full object-contain" />
         ) : status === "running" ? (
           <span className="text-xs text-zinc-400 animate-pulse">Generating…</span>
         ) : status === "error" ? (
@@ -87,7 +106,239 @@ function TileCard({
           <span className="text-xs text-zinc-300">Queued</span>
         )}
       </div>
+      {event?.error && status === "done" && (
+        <p className="text-[10px] text-amber-600 leading-tight">{event.error}</p>
+      )}
     </div>
+  );
+}
+
+// ── Metric tile ───────────────────────────────────────────────────────────────
+
+function MetricTile({
+  label,
+  value,
+  sub,
+  highlight,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  highlight?: boolean;
+}) {
+  return (
+    <div
+      className={`rounded-lg border p-4 flex flex-col gap-1 ${
+        highlight
+          ? "border-brand-red/30 bg-red-50"
+          : "border-zinc-200 bg-white"
+      }`}
+    >
+      <span className="text-xs text-zinc-400 uppercase tracking-wide">{label}</span>
+      <span className={`text-2xl font-semibold ${highlight ? "text-brand-red" : "text-zinc-800"}`}>
+        {value}
+      </span>
+      {sub && <span className="text-xs text-zinc-400">{sub}</span>}
+    </div>
+  );
+}
+
+// ── Live recompute from slider ────────────────────────────────────────────────
+
+function recompute(
+  runResult: RunResult,
+  manualMin: number,
+): { timeSaved: number; reductionPct: number } {
+  const manual = runResult.stats.variantsProduced * manualMin;
+  const saved = manual - runResult.stats.pipelineMinutes;
+  const pct = manual > 0 ? (saved / manual) * 100 : 0;
+  return { timeSaved: +saved.toFixed(1), reductionPct: +pct.toFixed(1) };
+}
+
+// ── Insights dashboard ────────────────────────────────────────────────────────
+
+function InsightsDashboard({ runResult }: { runResult: RunResult }) {
+  const defaultManual = Math.round(
+    runResult.stats.variantsProduced > 0
+      ? (runResult.stats.timeSavedMinutes + runResult.stats.pipelineMinutes) /
+          runResult.stats.variantsProduced
+      : 30,
+  );
+  const [manualMin, setManualMin] = useState(defaultManual);
+  const { timeSaved, reductionPct } = recompute(runResult, manualMin);
+  const { stats } = runResult;
+
+  return (
+    <section className="flex flex-col gap-4">
+      <div className="flex items-center justify-between gap-4 flex-wrap">
+        <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+          Insights — generation efficiency
+        </h2>
+        <p className="text-xs text-zinc-400 italic">
+          Real run data only — no fabricated ad-performance metrics
+        </p>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <MetricTile
+          label="Variants produced"
+          value={String(stats.variantsProduced)}
+          sub={`${stats.heroImagesGenerated} generated · ${stats.heroImagesReused} reused`}
+        />
+        <MetricTile
+          label="Time saved"
+          value={`${timeSaved} min`}
+          sub={`${reductionPct}% vs. manual baseline`}
+          highlight
+        />
+        <MetricTile
+          label="Cost / variant"
+          value={`$${stats.costPerVariantUsd.toFixed(4)}`}
+          sub={`$${stats.totalCostUsd.toFixed(4)} total · ${stats.apiCalls} API calls`}
+        />
+        <MetricTile
+          label="Brand compliance"
+          value={`${stats.brandCompliancePassRate}%`}
+          sub="hero palette + copy QA"
+        />
+        <MetricTile
+          label="Hero latency"
+          value={`${(stats.heroLatencyP50Ms / 1000).toFixed(1)}s p50`}
+          sub={`${(stats.heroLatencyP95Ms / 1000).toFixed(1)}s p95`}
+        />
+      </div>
+
+      {/* Manual-baseline slider */}
+      <div className="border border-zinc-200 rounded-lg p-4 bg-white flex flex-col gap-3">
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <p className="text-sm font-medium text-zinc-700">
+              Manual baseline: <span className="text-brand-red font-semibold">{manualMin} min/variant</span>
+            </p>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Stated assumption — not measured. Adjust to see how the ROI math changes.
+            </p>
+          </div>
+          <div className="text-right">
+            <p className="text-sm font-semibold text-zinc-800">{timeSaved} min saved</p>
+            <p className="text-xs text-zinc-400">{reductionPct}% reduction</p>
+          </div>
+        </div>
+        <input
+          type="range"
+          min={5}
+          max={120}
+          step={5}
+          value={manualMin}
+          onChange={(e) => setManualMin(Number(e.target.value))}
+          className="w-full accent-[#FA0C00]"
+        />
+        <div className="flex justify-between text-xs text-zinc-400">
+          <span>5 min (fast team)</span>
+          <span className="text-zinc-300">← drag to recompute →</span>
+          <span>120 min (slow team)</span>
+        </div>
+        <p className="text-xs text-zinc-300">
+          AI generation: {stats.pipelineMinutes.toFixed(2)} min wall-clock
+          · formula: {stats.variantsProduced} variants × {manualMin} min − {stats.pipelineMinutes.toFixed(2)} min AI = {timeSaved} min
+        </p>
+      </div>
+    </section>
+  );
+}
+
+// ── Compliance breakdown ──────────────────────────────────────────────────────
+
+function ComplianceBreakdown({ runResult }: { runResult: RunResult }) {
+  const anyHeroFlag = runResult.heroes.some((h) => h.qaFlag && !h.qaFlag.onBrand);
+  const anyCopyFlag = runResult.copies.some((c) => c.qaFlag?.found);
+
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+        Brand compliance breakdown
+      </h2>
+      <div className="text-xs text-zinc-400 leading-relaxed border-l-2 border-zinc-200 pl-3">
+        We check the model&apos;s <em>uncontrolled</em> output — the raw hero image (palette drift)
+        and the generated copy (prohibited words). Logo, scrim, and text layout are
+        guaranteed-by-construction by the render-pack gate and are not re-checked here.
+      </div>
+
+      {/* Hero palette checks */}
+      <div className="border border-zinc-200 rounded-lg overflow-hidden">
+        <div className="px-4 py-2.5 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between">
+          <span className="text-xs font-semibold text-zinc-600">Hero palette (dominant color vs. brand)</span>
+          {!anyHeroFlag && (
+            <span className="text-xs text-emerald-600 font-medium">All passed ✓</span>
+          )}
+        </div>
+        <div className="divide-y divide-zinc-100">
+          {runResult.heroes.map((h) => {
+            const flag = h.qaFlag;
+            if (!flag) return null;
+            const colorSwatch = flag
+              ? `rgb(${flag.dominant.r},${flag.dominant.g},${flag.dominant.b})`
+              : null;
+            return (
+              <div key={h.product} className="px-4 py-3 flex items-center gap-3 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  {colorSwatch && (
+                    <span
+                      className="w-5 h-5 rounded border border-zinc-200 flex-shrink-0"
+                      style={{ background: colorSwatch }}
+                      title={`Dominant: ${colorSwatch}`}
+                    />
+                  )}
+                  <span className="text-sm font-medium text-zinc-700 truncate">{h.product}</span>
+                </div>
+                {flag.onBrand ? (
+                  <span className="text-xs text-emerald-600 font-medium whitespace-nowrap">
+                    ✓ on-brand (distance {flag.closestDistance} ≤ {flag.threshold})
+                  </span>
+                ) : (
+                  <span className="text-xs text-amber-700 font-medium whitespace-nowrap">
+                    ⚑ drift {flag.closestDistance} &gt; tolerance {flag.threshold}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Copy prohibited-word checks */}
+      <div className="border border-zinc-200 rounded-lg overflow-hidden">
+        <div className="px-4 py-2.5 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between">
+          <span className="text-xs font-semibold text-zinc-600">Copy — prohibited words</span>
+          {!anyCopyFlag && (
+            <span className="text-xs text-emerald-600 font-medium">All clear ✓</span>
+          )}
+        </div>
+        <div className="divide-y divide-zinc-100">
+          {runResult.copies.map((c) => (
+            <div key={`${c.product}/${c.locale}`} className="px-4 py-3 flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-sm font-medium text-zinc-700">
+                  {c.product} — {LOCALE_LABELS[c.locale] ?? c.locale}
+                </span>
+                {c.qaFlag?.found ? (
+                  <span className="text-xs text-red-600 font-medium">
+                    ✕ found: {c.qaFlag.matches.join(", ")}
+                  </span>
+                ) : (
+                  <span className="text-xs text-emerald-600 font-medium">✓ clear</span>
+                )}
+              </div>
+              {c.headline && (
+                <p className="text-xs text-zinc-400 italic">
+                  &quot;{c.headline}&quot; / &quot;{c.cta}&quot;
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -95,21 +346,19 @@ function TileCard({
 
 export function CampaignView({ id }: { id: string }) {
   const [brief, setBrief] = useState<CampaignBrief | null>(null);
-  const { events: streamEvents, stats, error: streamError } = useCampaignStream(id, true);
+  const { events: streamEvents, runResult, error: streamError } = useCampaignStream(id, true);
   const [localOverrides, setLocalOverrides] = useState<Record<string, AssetEvent>>({});
   const [regenState, setRegenState] = useState<Record<string, "loading" | "error">>({});
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Merge stream events with local overrides (regenerated tiles win).
   const events: Record<string, AssetEvent> = { ...streamEvents, ...localOverrides };
+  const stats = runResult?.stats ?? null;
 
   useEffect(() => {
     setBrief(loadCampaignBrief(id));
   }, [id]);
 
-  // ── Derived run status ───────────────────────────────────────────────────
-  const isRunning = !stats && !streamError;
   const tileCount = brief
     ? brief.products.length * brief.aspectRatios.length * brief.locales.length
     : 0;
@@ -119,28 +368,25 @@ export function CampaignView({ id }: { id: string }) {
   const errorCount = Object.values(events).filter(
     (e) => e.assetType === "tile" && e.status === "error",
   ).length;
+  const isRunning = !runResult && !streamError;
 
-  // ── Regenerate handler ───────────────────────────────────────────────────
-  const regenerate = async (
-    kind: "hero" | "copy",
-    product: string,
-    locale?: string,
-  ) => {
+  // ── Regenerate ────────────────────────────────────────────────────────────
+  const regenerate = async (kind: "hero" | "copy", product: string, locale?: string) => {
     const key = kind === "hero" ? `regen-hero-${product}` : `regen-copy-${product}-${locale}`;
     setRegenState((prev) => ({ ...prev, [key]: "loading" }));
-
     try {
       const res = await fetch(`/api/campaigns/${id}/regenerate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ kind, product, locale }),
       });
-      const data = await res.json() as { tiles?: Array<{ product: string; ratio: string; locale: string; status: "done" | "error"; url?: string; error?: string }> };
+      const data = await res.json() as {
+        tiles?: Array<{ product: string; ratio: string; locale: string; status: "done" | "error"; url?: string; error?: string }>;
+      };
       if (!res.ok || !data.tiles) {
         setRegenState((prev) => ({ ...prev, [key]: "error" }));
         return;
       }
-      // Apply regenerated tiles to local override state.
       const overrides: Record<string, AssetEvent> = {};
       for (const tile of data.tiles) {
         overrides[tileKey(tile.product, tile.ratio, tile.locale)] = {
@@ -164,12 +410,11 @@ export function CampaignView({ id }: { id: string }) {
     }
   };
 
-  // ── Save handler ─────────────────────────────────────────────────────────
+  // ── Save ──────────────────────────────────────────────────────────────────
   const handleSave = async () => {
     const res = await fetch(`/api/campaigns/${id}/save`, { method: "POST" });
-    if (res.ok) {
-      setSaved(true);
-    } else {
+    if (res.ok) setSaved(true);
+    else {
       const data = await res.json().catch(() => ({})) as { error?: string };
       setSaveError(data.error ?? "Save failed");
     }
@@ -187,7 +432,7 @@ export function CampaignView({ id }: { id: string }) {
   }
 
   return (
-    <div className="flex flex-col gap-8">
+    <div className="flex flex-col gap-10">
       {/* ── Header ─────────────────────────────────────────────────────── */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
@@ -208,11 +453,10 @@ export function CampaignView({ id }: { id: string }) {
         ) : stats ? (
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-            Done — {tileCount - errorCount}/{tileCount} tiles
+            Done — {tileCount - errorCount}/{tileCount} tiles · {stats.brandCompliancePassRate}% compliant
           </span>
         ) : streamError ? (
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200">
-            <span className="w-1.5 h-1.5 rounded-full bg-red-500" />
             Error
           </span>
         ) : null}
@@ -224,40 +468,38 @@ export function CampaignView({ id }: { id: string }) {
         </div>
       )}
 
-      {/* ── Hero status row ─────────────────────────────────────────────── */}
-      <div className="flex flex-wrap gap-4">
-        {brief.products.map((p) => {
-          const hEvent = events[heroKey(p.name)];
-          return (
-            <div key={p.name} className="flex items-center gap-2">
-              <StatusDot status={hEvent?.status} />
-              <span className="text-xs text-zinc-500">Hero: {p.name}</span>
-            </div>
-          );
-        })}
-      </div>
+      {/* ── Insights dashboard (shown once run completes) ────────────── */}
+      {runResult && <InsightsDashboard runResult={runResult} />}
 
       {/* ── Results grid ────────────────────────────────────────────────── */}
-      <div className="flex flex-col gap-10">
+      <section className="flex flex-col gap-8">
+        <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400 -mb-4">
+          Generated assets
+        </h2>
         {brief.products.map((product) => {
+          const heroEvent = events[heroKey(product.name)];
           const heroRegenKey = `regen-hero-${product.name}`;
-          const heroRegenLoading = regenState[heroRegenKey] === "loading";
-
           return (
-            <section key={product.name} className="flex flex-col gap-4">
-              {/* Product header + hero regen */}
+            <div key={product.name} className="flex flex-col gap-4">
+              {/* Product header */}
               <div className="flex items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-sm font-semibold text-zinc-800">{product.name}</h2>
-                  <p className="text-xs text-zinc-400 line-clamp-1">{product.description}</p>
+                <div className="flex items-center gap-2">
+                  <StatusDot status={heroEvent?.status} />
+                  <div>
+                    <span className="text-sm font-semibold text-zinc-800">{product.name}</span>
+                    <span className="ml-2 text-xs text-zinc-400">hero</span>
+                    {heroEvent?.error && (
+                      <span className="ml-2 text-xs text-amber-600">{heroEvent.error}</span>
+                    )}
+                  </div>
                 </div>
                 {stats && (
                   <button
                     onClick={() => regenerate("hero", product.name)}
-                    disabled={heroRegenLoading}
+                    disabled={regenState[heroRegenKey] === "loading"}
                     className="px-3 py-1 text-xs border border-zinc-300 rounded hover:bg-zinc-50 transition-colors disabled:opacity-50"
                   >
-                    {heroRegenLoading ? "Regenerating…" : "↺ Regenerate hero"}
+                    {regenState[heroRegenKey] === "loading" ? "Regenerating…" : "↺ Regenerate hero"}
                   </button>
                 )}
               </div>
@@ -266,31 +508,41 @@ export function CampaignView({ id }: { id: string }) {
               {brief.locales.map((locale) => {
                 const copyEvent = events[copyKey(product.name, locale)];
                 const copyRegenKey = `regen-copy-${product.name}-${locale}`;
-                const copyRegenLoading = regenState[copyRegenKey] === "loading";
-
                 return (
                   <div key={locale} className="border border-zinc-100 rounded-lg p-4 flex flex-col gap-3">
-                    {/* Locale header + copy status + copy regen */}
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
                       <div className="flex items-center gap-2">
                         <StatusDot status={copyEvent?.status} />
-                        <span className="text-xs font-medium text-zinc-600">
+                        <span className="text-xs font-semibold text-zinc-700">
                           {LOCALE_LABELS[locale] ?? locale}
                         </span>
-                        {copyEvent?.status === "done" && (
-                          <span className="text-xs text-zinc-400">copy ready</span>
+                        <span className="text-xs text-zinc-400">(copy)</span>
+                        {copyEvent?.error && (
+                          <span className="text-xs text-red-500">{copyEvent.error}</span>
                         )}
                       </div>
                       {stats && (
                         <button
                           onClick={() => regenerate("copy", product.name, locale)}
-                          disabled={copyRegenLoading}
+                          disabled={regenState[copyRegenKey] === "loading"}
                           className="px-3 py-1 text-xs border border-zinc-300 rounded hover:bg-zinc-50 transition-colors disabled:opacity-50"
                         >
-                          {copyRegenLoading ? "Regenerating…" : "↺ Regenerate copy"}
+                          {regenState[copyRegenKey] === "loading" ? "Regenerating…" : "↺ Regenerate copy"}
                         </button>
                       )}
                     </div>
+
+                    {/* Show generated copy text when available */}
+                    {runResult && (() => {
+                      const copyQa = runResult.copies.find(
+                        (c) => c.product === product.name && c.locale === locale,
+                      );
+                      return copyQa?.headline ? (
+                        <p className="text-xs text-zinc-500 italic border-l-2 border-zinc-200 pl-2">
+                          &quot;{copyQa.headline}&quot; / &quot;{copyQa.cta}&quot;
+                        </p>
+                      ) : null;
+                    })()}
 
                     {/* Three ratio tiles */}
                     <div className="grid grid-cols-3 gap-3">
@@ -305,34 +557,15 @@ export function CampaignView({ id }: { id: string }) {
                   </div>
                 );
               })}
-            </section>
+            </div>
           );
         })}
-      </div>
+      </section>
 
-      {/* ── Stats ───────────────────────────────────────────────────────── */}
-      {stats && (
-        <section className="border border-zinc-200 rounded-lg p-4">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400 mb-3">
-            Run stats
-          </h2>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-            {[
-              { label: "Variants produced", value: stats.variantsProduced },
-              { label: "Time saved (min)", value: stats.timeSavedMinutes?.toFixed(1) ?? "—" },
-              { label: "Total cost (USD)", value: stats.totalCostUsd != null ? `$${stats.totalCostUsd.toFixed(4)}` : "—" },
-              { label: "API calls", value: stats.apiCalls ?? "—" },
-            ].map(({ label, value }) => (
-              <div key={label} className="flex flex-col gap-0.5">
-                <span className="text-xs text-zinc-400">{label}</span>
-                <span className="text-sm font-semibold text-zinc-800">{value}</span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+      {/* ── Compliance breakdown (shown once run completes) ──────────── */}
+      {runResult && <ComplianceBreakdown runResult={runResult} />}
 
-      {/* ── Actions ─────────────────────────────────────────────────────── */}
+      {/* ── Actions ──────────────────────────────────────────────────── */}
       <div className="flex gap-3 flex-wrap">
         <a
           href="/campaigns/new"
@@ -353,12 +586,10 @@ export function CampaignView({ id }: { id: string }) {
             Saved ✓
           </span>
         )}
-        {saveError && (
-          <span className="text-sm text-red-600">{saveError}</span>
-        )}
+        {saveError && <span className="text-sm text-red-600">{saveError}</span>}
       </div>
 
-      {/* ── Brief JSON (collapsed) ───────────────────────────────────────── */}
+      {/* ── Brief JSON ───────────────────────────────────────────────── */}
       <details className="border border-zinc-200 rounded-md overflow-hidden">
         <summary className="cursor-pointer px-4 py-2.5 text-sm font-medium text-zinc-600 bg-zinc-50 select-none hover:bg-zinc-100 transition-colors">
           Full brief JSON

@@ -30,13 +30,68 @@ export const CampaignBriefSchema = z.object({
 });
 export type CampaignBrief = z.infer<typeof CampaignBriefSchema>;
 
-/** The atomic unit of work — one addressable, re-runnable asset. */
-export type AssetType = "image" | "copy";
-export interface AssetJob {
+/**
+ * Atomic units of work — the addressable, re-runnable primitives.
+ *
+ * THREE KINDS OF JOB, DIFFERENT KEY SHAPES:
+ *
+ *   - HERO is per-PRODUCT: one wide 16:9 model image, shared across every
+ *     ratio and locale for that product. Regenerating a hero invalidates
+ *     all 9 downstream tiles for that product.
+ *
+ *   - COPY is per-(product × LOCALE) — NOT per ratio. The strings
+ *     ("headline", "cta") are CONTENT (product × audience × language);
+ *     the aspect ratio only affects how they're PLACED on the canvas,
+ *     not what they say. So one Claude call per (product, locale)
+ *     produces text that lands on all three ratios for that pair.
+ *     Regenerating a copy job cascades to 3 tiles (one per ratio).
+ *
+ *   - TILE is per-(product × ratio × LOCALE): the finished, addressable
+ *     composited PNG. NOT a paid API call — inputs are a cached hero
+ *     and a cached copy; the composite step is deterministic. Storage
+ *     lives at this key. Regenerating a tile alone re-runs only the
+ *     composite (rare use case; typically the user regenerates content).
+ *
+ * WHY the discriminated union (not three flat interfaces): callers that
+ * receive an `AssetJob` (metric rows, storage keys) can `switch` on `kind`
+ * and get full type narrowing — no `if ("ratio" in job)` gymnastics, no
+ * accidental use of `ratio` on a HeroJob or CopyJob.
+ */
+export type AssetType = "hero" | "copy" | "tile";
+export type Locale = (typeof SUPPORTED_LOCALES)[number];
+
+export interface HeroJob {
+  kind: "hero";
   campaignId: string;
-  product: string; // Product.name
-  ratio: Ratio;
-  locale: (typeof SUPPORTED_LOCALES)[number];
-  assetType: AssetType;
+  product: string; // Product.name — the hero is per-product.
 }
-export const assetKey = (j: AssetJob) => `${j.campaignId}/${j.product}/${j.ratio}/${j.locale}/${j.assetType}`;
+
+export interface CopyJob {
+  kind: "copy";
+  campaignId: string;
+  product: string;
+  locale: Locale; // NO ratio — copy is content, not layout.
+}
+
+export interface TileJob {
+  kind: "tile";
+  campaignId: string;
+  product: string;
+  ratio: Ratio;
+  locale: Locale;
+}
+
+export type AssetJob = HeroJob | CopyJob | TileJob;
+
+/** Storage/metric key. Each kind has a distinct shape so no fake segment
+ *  sneaks into a key where it doesn't apply. */
+export const assetKey = (j: AssetJob): string => {
+  switch (j.kind) {
+    case "hero":
+      return `${j.campaignId}/${j.product}/hero`;
+    case "copy":
+      return `${j.campaignId}/${j.product}/${j.locale}/copy`;
+    case "tile":
+      return `${j.campaignId}/${j.product}/${j.ratio}/${j.locale}/tile`;
+  }
+};
