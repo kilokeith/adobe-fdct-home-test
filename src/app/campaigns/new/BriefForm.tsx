@@ -73,6 +73,7 @@ export function BriefForm() {
 
   // ── UI state ─────────────────────────────────────────────────────────────
   const [submitErrors, setSubmitErrors] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [uploadFileName, setUploadFileName] = useState("");
   const [suggestedLocales, setSuggestedLocales] = useState<Locale[]>(["en"]);
@@ -232,8 +233,11 @@ export function BriefForm() {
     aspectRatios: canonicalRatios(aspectRatios),
   });
 
-  // ── Submit: validate → store → navigate ──────────────────────────────────
-  const handleSubmit = (e: React.FormEvent) => {
+  // ── Submit: validate → POST → store → navigate ───────────────────────────
+  // POST registers the job server-side (validates brand, loads render pack)
+  // before navigating. If the server rejects, we surface the error here
+  // instead of landing on a broken campaign page.
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitErrors([]);
 
@@ -246,6 +250,25 @@ export function BriefForm() {
     }
 
     const id = crypto.randomUUID();
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/campaigns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ campaignId: id, brief: result.data }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({})) as { error?: string };
+        setSubmitErrors([err.error ?? `Server error ${res.status}`]);
+        return;
+      }
+    } catch (err) {
+      setSubmitErrors([err instanceof Error ? err.message : "Network error"]);
+      return;
+    } finally {
+      setSubmitting(false);
+    }
+
     saveCampaignBrief(id, result.data);
     clearDraft();
     router.push(`/campaigns/${id}`);
@@ -474,9 +497,10 @@ export function BriefForm() {
       <div className="flex items-center gap-4 flex-wrap">
         <button
           type="submit"
-          className="px-6 py-2.5 bg-brand-red text-white font-medium rounded-md hover:opacity-90 transition-opacity"
+          disabled={submitting}
+          className="px-6 py-2.5 bg-brand-red text-white font-medium rounded-md hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          Generate campaign →
+          {submitting ? "Starting…" : "Generate campaign →"}
         </button>
         <span className="text-xs text-zinc-400">
           {products.length} products × {aspectRatios.size} ratios ×{" "}

@@ -1,53 +1,95 @@
 /**
- * The pipeline. Iterates (product × ratio × locale), calls the image + copy
- * providers, hands bytes to the store, streams progress events, and rolls up
- * a run-level manifest + stats.
+ * The pipeline. THREE-PHASE from the Phase 3+ copy refactor onward:
  *
- * WHY `generateAsset` is exported (and separate from `runCampaign`): it is the
- * atomic, re-runnable unit. The web app's per-tile "Regenerate" button
- * (Phase 5) will call `generateAsset` for exactly one tile and swap that
- * result — the pipeline is defined once here; `runCampaign` is just a loop.
+ *   A) HERO PHASE — generate ONE wide 16:9 hero per PRODUCT (see
+ *      `aspect-ratios.ts::HERO_SOURCE_RATIO`). Expensive; cached
+ *      in-process. Reuse-first via `tryReuseHero`. Hero QA (palette
+ *      drift) runs once here, not per tile.
  *
- * PHASE 2 SHAPE:
- *   - Compositor is wired (Phase 1) and receives a validated RenderPack.
- *   - Real Bedrock providers ship when configured; fakes remain the offline
- *     fallback via `factory.ts`.
- *   - QA on UNCONTROLLED inputs runs per tile: hero-palette drift on the raw
- *     model image (before composite) and prohibited-word scan on generated
- *     copy. Both are advisory — a flag lands on `TileOutcome.qaFlags` for
- *     reviewer + regeneration, never fails the tile.
- *   - Sequential execution: `ctx.concurrency` still accepted for signature
- *     stability; Phase 5 wires p-limit without changing the surface.
- *   - Copy strings live in `manifest.json` alongside the composited image,
- *     not as separate files.
+ *   B) COPY PHASE — generate ONE headline+CTA per (product × LOCALE).
+ *      Copy is CONTENT (product × audience × language); ratio only
+ *      affects how it's placed, so we call Claude once per (product,
+ *      locale) and reuse those strings across all three ratios. Kills
+ *      3× redundant spend + the brand-consistency risk of getting
+ *      three subtly different English headlines for the same product.
+ *      Prohibited-word QA runs here.
+ *
+ *   C) TILE PHASE — for each (product × ratio × locale): crop the
+ *      cached hero to the target ratio via a deterministic focal-point
+ *      crop (see `crop.ts`), fetch the cached copy for (product,
+ *      locale), composite, persist. NO API CALLS in this phase — pure
+ *      pixel work.
+ *
+ * COST MATH (sample brief: 2 products × 3 ratios × 3 locales):
+ *   - Old (copy per tile): 2 image + 18 copy = 20 API calls.
+ *   - New (copy per (product,locale)): 2 image + 6 copy = 8 API calls.
+ *   3× copy-spend reduction + brand-consistency guarantee.
+ *
+ * ATOMIC RE-RUN UNITS (Phase 5 Regenerate button):
+ *   - `generateHero(product)` → re-run hero, cascade all 9 tiles.
+ *   - `generateCopy(product, locale)` → re-run copy for one (product,
+ *     locale) pair, cascade the 3 tiles that share that copy.
+ *   - `generateTile(product, ratio, locale, hero, copy)` → re-composite
+ *     only (rarely used; composition is deterministic).
+ *
+ * SOFT-ERROR DISCIPLINE: a failed hero fails every tile for that
+ * product with a clear "hero: <reason>" — no wasted copy calls. A
+ * failed copy for one (product, locale) fails only the 3 tiles that
+ * share it; the other 6 tiles for that product ship unaffected. One
+ * bad tile never sinks an otherwise-good run.
+ *
+ * PARALLEL EXECUTION: Phase 5 wires p-limit across all three phases with
+ * a single shared limit so the total concurrent Bedrock calls never exceeds
+ * `ctx.concurrency` regardless of how many products × locales are in the
+ * brief. Tile phase has no API calls; it parallelizes freely within the
+ * same limit (pixel work, not Bedrock work).
  *
  * DEFENSIBILITY: every branch, every default, every knob has a comment
  * explaining what it does and why. No hidden constants; no magic ordering.
  */
-import type { CampaignBrief, AssetJob } from "../schema/campaign.schema";
+import pLimit from "p-limit";
+import type {
+  CampaignBrief,
+  HeroJob,
+  CopyJob,
+  TileJob,
+  Locale,
+} from "../schema/campaign.schema";
 import { assetKey } from "../schema/campaign.schema";
 import type { BrandGuidelines } from "../schema/brand-guidelines.schema";
-import type { Locale } from "../config/region-locale-map";
 import type { ImageProvider, ImageTier, Ratio } from "../providers/image-provider";
 import type { CopyProvider } from "../providers/copy-provider";
 import type { AssetStore } from "../storage/asset-store";
+import { slug } from "../storage/fs-store";
 import { computeStats, type AssetResult } from "../stats/metrics";
 import { loadRenderPack, type RenderPack } from "./render-pack";
 import { compositeMessage } from "./compositor";
+import { cropToRatio } from "./crop";
+import { buildHeroPrompt, HERO_NEGATIVE_PROMPT } from "./hero-prompt";
+import { HERO_SOURCE_RATIO } from "../config/aspect-ratios";
 import { checkHeroPalette, type HeroPaletteFlag } from "../qa/hero-palette-check";
 import { checkProhibitedWords, type ProhibitedWordFlag } from "../qa/prohibited-word-check";
+import { tryReuseHero } from "./hero-reuse";
+
+/** Sentinel used in `HeroOutcome.model` when the hero was pulled from an
+ *  input asset instead of the image provider. Distinct from "fake" or a
+ *  real Stability model ID so the manifest reader can tell at a glance. */
+const REUSED_HERO_MODEL = "reused-input-asset";
 
 // ── public types ─────────────────────────────────────────────────────────────
 
-/** `warned` = tile succeeded but QA flagged something (hero drift or a
- *  prohibited word slipped past Claude). Not a failure; a signal for review. */
+/** `warned` = job succeeded but QA flagged something. Not a failure; a
+ *  signal for review. */
 export type ProgressStatus = "started" | "completed" | "reused" | "failed" | "warned";
 
 export interface ProgressEvent {
   product: string;
-  ratio: Ratio;
-  locale: Locale;
-  assetType: "image" | "copy";
+  /** Present on `copy` (per product+locale) and `tile` events; absent on `hero`. */
+  locale?: Locale;
+  /** Present only on `tile` events. Absent on `hero` (per product) and
+   *  `copy` (per product+locale — no ratio). */
+  ratio?: Ratio;
+  assetType: "hero" | "copy" | "tile";
   status: ProgressStatus;
   error?: string;
   latencyMs?: number;
@@ -65,24 +107,99 @@ export interface RunContext {
   tier?: ImageTier;
   /** Baseline for the "time saved vs. manual" metric. Documented assumption. */
   manualMinutesPerVariant: number;
-  /** p-limit ceiling honored from Phase 5; accepted here for signature stability. */
+  /** p-limit ceiling — honored across all three pipeline phases. */
   concurrency: number;
-  /** Fixed seed → reproducible demo. Fake provider echoes it; Phase 2 uses it. */
+  /** Fixed seed → reproducible demo. Fake provider echoes it. */
   seed?: number;
+  /**
+   * When the web API starts a run it passes the UUID it already allocated
+   * (the job ID from job-store). The CLI omits this and gets an auto-generated
+   * timestamp-based ID. Both guarantee uniqueness; the UUID is more stable
+   * across server restarts since the job-store keyed on it.
+   */
+  campaignId?: string;
 }
 
-/** Advisory QA signals from Phase 2 checks on uncontrolled model outputs.
- *  Presence of any flag with `onBrand === false` / `found === true` means the
- *  tile shipped but a reviewer should decide whether to regenerate. */
+/** One hero result — one row per product. In-memory `heroBytes` is not
+ *  serialized to the manifest (that's what the intermediates on disk are for). */
+export interface HeroOutcome {
+  campaignId: string;
+  product: string;
+  status: "completed" | "failed";
+  /** True when the hero came from an input asset (via `tryReuseHero`)
+   *  instead of the image provider. `costUsd` and `latencyMs` are ~0
+   *  for reused heroes, but the outcome still occupies one row in the
+   *  manifest per product so reviewers can see reuse rate at a glance. */
+  reused?: boolean;
+  location?: string; // where the raw hero was persisted for diagnostics
+  model?: string; // real model ID, "fake", or REUSED_HERO_MODEL sentinel
+  latencyMs?: number;
+  costUsd?: number;
+  seed?: number;
+  qaFlag?: HeroPaletteFlag;
+  error?: string;
+  /** Metric row for this hero call (fed to run-level `computeStats`). */
+  result?: AssetResult;
+}
+
+/** In-memory hero bundle shared across every tile of one product.
+ *  Exported so the web app's job-store can cache it for Regenerate. */
+export interface HeroBundle {
+  outcome: HeroOutcome;
+  heroBytes?: Buffer; // present iff outcome.status === "completed"
+}
+
+/**
+ * One copy result — one row per (product, locale). Shared across all
+ * three ratio tiles for that pair.
+ *
+ * WHY separate from `TileOutcome`: copy is a distinct atomic unit under
+ * the Phase 3+ model. Keeping its provenance (model, tokens spent,
+ * latency, QA) in its own row means the manifest can answer "which
+ * copy call generated the text on this tile?" without duplicating
+ * fields across 3 tile rows.
+ */
+export interface CopyOutcome {
+  campaignId: string;
+  product: string;
+  locale: Locale;
+  status: "completed" | "failed";
+  headline?: string;
+  cta?: string;
+  model?: string;
+  latencyMs?: number;
+  costUsd?: number;
+  qaFlag?: ProhibitedWordFlag;
+  error?: string;
+  /** Metric row for this copy call. */
+  result?: AssetResult;
+}
+
+/** In-memory bundle for one (product, locale) copy result. Consumed by
+ *  every ratio tile for the same pair.
+ *  Exported so the web app's job-store can cache it for Regenerate. */
+export interface CopyBundle {
+  outcome: CopyOutcome;
+}
+
+/** Advisory QA signals surfaced on each tile. Both are inherited — the
+ *  hero palette flag from the shared hero, the prohibited-word flag from
+ *  the shared copy. */
 export interface QaFlags {
-  /** Set when the raw model hero's dominant color is checked. `undefined`
-   *  if the check was skipped (e.g. image leg failed before QA ran). */
   heroPalette?: HeroPaletteFlag;
-  /** Set when generated copy is scanned. `undefined` if copy leg failed. */
   prohibitedWords?: ProhibitedWordFlag;
 }
 
-/** One (product, ratio, locale) result — one row in the manifest. */
+/**
+ * One (product, ratio, locale) tile — one row in the manifest per finished
+ * PNG. Composite step only; no API calls.
+ *
+ * DENORMALIZATION NOTE: `headline` and `cta` are copied from the shared
+ * `CopyOutcome` for reviewer convenience — reading the manifest, you can
+ * see what text landed on each tile without joining against `copies[]`.
+ * `heroModel` and `copyModel` denormalize the shared upstream models for
+ * the same reason.
+ */
 export interface TileOutcome {
   campaignId: string;
   product: string;
@@ -90,67 +207,202 @@ export interface TileOutcome {
   locale: Locale;
   status: "completed" | "failed";
   location?: string;
-  headline?: string;
-  cta?: string;
-  imageModel?: string;
+  headline?: string; // denormalized from CopyOutcome for the same (product, locale)
+  cta?: string; // denormalized from CopyOutcome for the same (product, locale)
+  heroModel?: string;
   copyModel?: string;
   error?: string;
-  /** Per-leg metric rows (image + copy). Fed to computeStats at the run level. */
-  results: AssetResult[];
-  /** Advisory QA signals; absent when neither check fired. */
   qaFlags?: QaFlags;
 }
 
 export interface CampaignRunResult {
   campaignId: string;
+  heroes: HeroOutcome[];
+  copies: CopyOutcome[];
   outcomes: TileOutcome[];
   stats: ReturnType<typeof computeStats>;
   manifestPath: string;
   statsPath: string;
+  /** Cached for Regenerate: hero bytes + outcome per product. */
+  heroBundles: Map<string, HeroBundle>;
+  /** Cached for Regenerate: copy strings + outcome per (product::locale). */
+  copyBundles: Map<string, CopyBundle>;
 }
 
-// ── atomic unit ──────────────────────────────────────────────────────────────
+// ── hero-phase primitive ─────────────────────────────────────────────────────
 
 /**
- * Produce one (product, ratio, locale) tile. Safe to call in isolation —
- * that's the whole point (Phase 5 "Regenerate this tile" reuses this exact
- * function). A failure of either leg (copy or image) is captured on the
- * returned outcome; the pipeline never throws through this boundary because
- * one bad tile must not sink an otherwise-good run.
+ * Generate the master 16:9 hero for one product. Also runs palette QA and
+ * persists the raw hero + all three pre-composite crops to the store's
+ * intermediate area so a reviewer can see exactly what the model produced
+ * before any text landed on top.
+ *
+ * ALWAYS `HERO_SOURCE_RATIO` (16:9). The crop module derives 1:1 and 9:16
+ * downstream. Composition rules in `hero-prompt.ts` promise the model
+ * will place the product at a known focal point so the deterministic
+ * crop can grab it cleanly.
+ *
+ * REUSE PATH: before invoking the image provider, we ask the store if
+ * there's an input asset for this product (`tryReuseHero`). A hit skips
+ * Bedrock entirely, saves the input into the same `_hero/`
+ * intermediates + runs the same palette QA. A miss falls through to
+ * generation. Reused heroes carry `reused: true` and
+ * `model: REUSED_HERO_MODEL` in the manifest.
  */
-export async function generateAsset(
-  tile: {
-    campaignId: string;
-    product: CampaignBrief["products"][number];
-    ratio: Ratio;
-    locale: Locale;
-  },
+export async function generateHero(
+  product: CampaignBrief["products"][number],
   brief: CampaignBrief,
   ctx: RunContext,
-  pack: RenderPack,
+  campaignId: string,
   hooks?: RunHooks,
-): Promise<TileOutcome> {
-  const { campaignId, product, ratio, locale } = tile;
-  const emit = (
-    assetType: "image" | "copy",
-    status: ProgressStatus,
-    extra: Partial<ProgressEvent> = {},
-  ) => hooks?.onProgress?.({ product: product.name, ratio, locale, assetType, status, ...extra });
+): Promise<HeroBundle> {
+  const heroJob: HeroJob = { kind: "hero", campaignId, product: product.name };
+  const productSlug = slug(product.name);
+  const emit = (status: ProgressStatus, extra: Partial<ProgressEvent> = {}) =>
+    hooks?.onProgress?.({ product: product.name, assetType: "hero", status, ...extra });
 
-  const results: AssetResult[] = [];
-  const imageJob: AssetJob = { campaignId, product: product.name, ratio, locale, assetType: "image" };
-  const copyJob: AssetJob = { campaignId, product: product.name, ratio, locale, assetType: "copy" };
-  const qaFlags: QaFlags = {};
+  // ── REUSE FIRST ─────────────────────────────────────────────────────
+  emit("started");
+  const reusedBytes = await tryReuseHero(product, ctx.store);
+  if (reusedBytes) {
+    const heroWrite = await ctx.store.writeIntermediate(
+      `_hero/${productSlug}/hero.png`,
+      reusedBytes,
+    );
+    for (const ratio of brief.aspectRatios) {
+      const cropped = await cropToRatio(reusedBytes, ratio);
+      await ctx.store.writeIntermediate(
+        `_hero/${productSlug}/${ratio.replace(":", "x")}.png`,
+        cropped,
+      );
+    }
+    const qaFlag = await checkHeroPalette(reusedBytes, ctx.brand);
+    emit("reused", {
+      latencyMs: 0,
+      error: qaFlag.onBrand
+        ? undefined
+        : `reused hero palette drift: dominant rgb(${qaFlag.dominant.r},${qaFlag.dominant.g},${qaFlag.dominant.b}) ` +
+          `${qaFlag.closestDistance} > tolerance ${qaFlag.threshold}`,
+    });
+    return {
+      heroBytes: reusedBytes,
+      outcome: {
+        campaignId,
+        product: product.name,
+        status: "completed",
+        reused: true,
+        location: heroWrite.location,
+        model: REUSED_HERO_MODEL,
+        latencyMs: 0,
+        costUsd: 0,
+        qaFlag,
+        result: {
+          key: assetKey(heroJob),
+          assetType: "hero",
+          latencyMs: 0,
+          costUsd: 0,
+        },
+      },
+    };
+  }
 
-  // Tracked so a failure gets labeled with the correct leg in the progress
-  // stream instead of a generic "image" event.
-  let phase: "copy" | "image" = "copy";
+  // ── GENERATE ─────────────────────────────────────────────────────────
+  try {
+    const image = await ctx.image.generate({
+      prompt: buildHeroPrompt(product),
+      negativePrompt: HERO_NEGATIVE_PROMPT,
+      ratio: HERO_SOURCE_RATIO,
+      tier: ctx.tier,
+      seed: ctx.seed,
+    });
+
+    const heroWrite = await ctx.store.writeIntermediate(
+      `_hero/${productSlug}/hero.png`,
+      image.image,
+    );
+    for (const ratio of brief.aspectRatios) {
+      const cropped = await cropToRatio(image.image, ratio);
+      await ctx.store.writeIntermediate(
+        `_hero/${productSlug}/${ratio.replace(":", "x")}.png`,
+        cropped,
+      );
+    }
+
+    const qaFlag = await checkHeroPalette(image.image, ctx.brand);
+    const status: ProgressStatus = qaFlag.onBrand ? "completed" : "warned";
+    emit(status, {
+      latencyMs: image.latencyMs,
+      error: qaFlag.onBrand
+        ? undefined
+        : `hero palette drift: dominant rgb(${qaFlag.dominant.r},${qaFlag.dominant.g},${qaFlag.dominant.b}) ` +
+          `${qaFlag.closestDistance} > tolerance ${qaFlag.threshold}`,
+    });
+
+    return {
+      heroBytes: image.image,
+      outcome: {
+        campaignId,
+        product: product.name,
+        status: "completed",
+        location: heroWrite.location,
+        model: image.model,
+        latencyMs: image.latencyMs,
+        costUsd: image.costUsd,
+        seed: image.seed,
+        qaFlag,
+        result: {
+          key: assetKey(heroJob),
+          assetType: "hero",
+          latencyMs: image.latencyMs,
+          costUsd: image.costUsd,
+        },
+      },
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    emit("failed", { error: message });
+    return {
+      outcome: {
+        campaignId,
+        product: product.name,
+        status: "failed",
+        error: message,
+      },
+    };
+  }
+}
+
+// ── copy-phase primitive ─────────────────────────────────────────────────────
+
+/**
+ * Generate localized copy for one (product, locale). Runs prohibited-word
+ * QA on the result. Safe to call in isolation — Phase 5 "Regenerate this
+ * copy" reuses this exact function, then cascades to the 3 ratio tiles.
+ *
+ * WHY the ratio is NOT an input: copy is CONTENT (product × audience ×
+ * language). Ratio affects how the strings are placed by the compositor,
+ * not what they say. One call here, three tiles downstream.
+ */
+export async function generateCopy(
+  product: CampaignBrief["products"][number],
+  locale: Locale,
+  brief: CampaignBrief,
+  ctx: RunContext,
+  campaignId: string,
+  hooks?: RunHooks,
+): Promise<CopyBundle> {
+  const copyJob: CopyJob = { kind: "copy", campaignId, product: product.name, locale };
+  const emit = (status: ProgressStatus, extra: Partial<ProgressEvent> = {}) =>
+    hooks?.onProgress?.({
+      product: product.name,
+      locale,
+      assetType: "copy",
+      status,
+      ...extra,
+    });
 
   try {
-    // Copy first: cheaper + faster, and the compositor (Phase 1) needs the
-    // strings before it can overlay them. Doing copy first also means an image
-    // failure doesn't waste a copy call on a tile the user must re-run anyway.
-    emit("copy", "started");
+    emit("started");
     const copy = await ctx.copy.generate({
       productName: product.name,
       productDescription: product.description,
@@ -161,73 +413,147 @@ export async function generateAsset(
       brandVoice: ctx.brand.voice,
       prohibitedWords: ctx.brand.prohibitedWords,
     });
-    results.push({
-      key: assetKey(copyJob),
-      assetType: "copy",
-      latencyMs: copy.latencyMs,
-      costUsd: copy.costUsd,
-    });
 
-    // QA on generated copy — the prompt tells Claude not to use these words,
-    // but slips happen (idioms, cross-locale surprises). Advisory: surface a
-    // flag; never fail the tile.
-    qaFlags.prohibitedWords = checkProhibitedWords(
+    // QA on generated copy — the prompt tells Claude not to use these
+    // words, but slips happen. Advisory: surface a flag; never fail.
+    const qaFlag = checkProhibitedWords(
       { headline: copy.headline, cta: copy.cta },
       ctx.brand.prohibitedWords,
     );
-    if (qaFlags.prohibitedWords.found) {
-      emit("copy", "warned", {
-        error: `prohibited words in copy: ${qaFlags.prohibitedWords.matches.join(", ")}`,
-      });
-    } else {
-      emit("copy", "completed", { latencyMs: copy.latencyMs });
-    }
 
-    phase = "image";
-    emit("image", "started");
-    const image = await ctx.image.generate({
-      // Phase 2+ can layer a richer prompt builder that mixes product
-      // description + brand voice + region cues; for now the product
-      // description IS the hero-scene brief.
-      prompt: product.description,
+    const status: ProgressStatus = qaFlag.found ? "warned" : "completed";
+    emit(status, {
+      latencyMs: copy.latencyMs,
+      error: qaFlag.found
+        ? `prohibited words in copy: ${qaFlag.matches.join(", ")}`
+        : undefined,
+    });
+
+    return {
+      outcome: {
+        campaignId,
+        product: product.name,
+        locale,
+        status: "completed",
+        headline: copy.headline,
+        cta: copy.cta,
+        model: copy.model,
+        latencyMs: copy.latencyMs,
+        costUsd: copy.costUsd,
+        qaFlag,
+        result: {
+          key: assetKey(copyJob),
+          assetType: "copy",
+          latencyMs: copy.latencyMs,
+          costUsd: copy.costUsd,
+        },
+      },
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    emit("failed", { error: message });
+    return {
+      outcome: {
+        campaignId,
+        product: product.name,
+        locale,
+        status: "failed",
+        error: message,
+      },
+    };
+  }
+}
+
+// ── tile-phase primitive ─────────────────────────────────────────────────────
+
+/**
+ * Produce one (product, ratio, locale) tile from an already-generated
+ * hero and copy. No API calls — just crop + composite + persist. Safe to
+ * call in isolation: Phase 5 "Regenerate this tile" reuses this exact
+ * function passing the cached hero + copy.
+ *
+ * A hero or copy failure cascades to every affected tile with a clear
+ * `hero: <reason>` / `copy: <reason>` message.
+ */
+export async function generateTile(
+  tile: {
+    campaignId: string;
+    product: CampaignBrief["products"][number];
+    ratio: Ratio;
+    locale: Locale;
+  },
+  ctx: RunContext,
+  pack: RenderPack,
+  heroBundle: HeroBundle,
+  copyBundle: CopyBundle,
+  hooks?: RunHooks,
+): Promise<TileOutcome> {
+  const { campaignId, product, ratio, locale } = tile;
+  const emit = (status: ProgressStatus, extra: Partial<ProgressEvent> = {}) =>
+    hooks?.onProgress?.({
+      product: product.name,
       ratio,
-      tier: ctx.tier,
-      seed: ctx.seed,
-    });
-    results.push({
-      key: assetKey(imageJob),
-      assetType: "image",
-      latencyMs: image.latencyMs,
-      costUsd: image.costUsd,
+      locale,
+      assetType: "tile",
+      status,
+      ...extra,
     });
 
-    // QA on the RAW hero (before compositing overlays anything). This is
-    // the only artifact we don't control — the model may drift off-brand
-    // no matter how tight the prompt is. Advisory: surface a flag; the
-    // reviewer decides whether to regenerate.
-    qaFlags.heroPalette = await checkHeroPalette(image.image, ctx.brand);
-    if (!qaFlags.heroPalette.onBrand) {
-      emit("image", "warned", {
-        error:
-          `hero palette drift: dominant rgb(${qaFlags.heroPalette.dominant.r},` +
-          `${qaFlags.heroPalette.dominant.g},${qaFlags.heroPalette.dominant.b}) ` +
-          `${qaFlags.heroPalette.closestDistance} > tolerance ${qaFlags.heroPalette.threshold}`,
-      });
-    }
+  const tileJob: TileJob = { kind: "tile", campaignId, product: product.name, ratio, locale };
 
-    // Composite the localized headline + CTA + logo onto the hero image.
-    // The RenderPack was built and validated at run start, so a missing
-    // logo or font would have failed the run before we got here.
-    const composited = await compositeMessage(image.image, {
-      headline: copy.headline,
-      cta: copy.cta,
+  emit("started");
+
+  // Cascade upstream failure — no wasted composite work.
+  if (heroBundle.outcome.status !== "completed" || !heroBundle.heroBytes) {
+    const message = `hero: ${heroBundle.outcome.error ?? "not available"}`;
+    emit("failed", { error: message });
+    return {
+      campaignId,
+      product: product.name,
+      ratio,
+      locale,
+      status: "failed",
+      error: message,
+    };
+  }
+  if (
+    copyBundle.outcome.status !== "completed" ||
+    !copyBundle.outcome.headline ||
+    !copyBundle.outcome.cta
+  ) {
+    const message = `copy: ${copyBundle.outcome.error ?? "not available"}`;
+    emit("failed", { error: message });
+    return {
+      campaignId,
+      product: product.name,
+      ratio,
+      locale,
+      status: "failed",
+      error: message,
+    };
+  }
+
+  // QA flags on the tile are INHERITED from the shared upstream units —
+  // the same hero + same copy underneath, so the same assessments apply.
+  const qaFlags: QaFlags = {
+    heroPalette: heroBundle.outcome.qaFlag,
+    prohibitedWords: copyBundle.outcome.qaFlag,
+  };
+
+  try {
+    // Crop the shared hero to the target ratio, then composite the shared
+    // copy strings. The compositor's per-ratio LAYOUT (top vs. bottom
+    // text, font sizing, safe zones) stays ratio-specific — only the
+    // STRINGS are shared across ratios, not the composition.
+    const cropped = await cropToRatio(heroBundle.heroBytes, ratio);
+    const composited = await compositeMessage(cropped, {
+      headline: copyBundle.outcome.headline,
+      cta: copyBundle.outcome.cta,
       ratio,
       pack,
     });
-    const written = await ctx.store.writeAsset(imageJob, composited);
-    if (qaFlags.heroPalette.onBrand) {
-      emit("image", "completed", { latencyMs: image.latencyMs });
-    }
+    const written = await ctx.store.writeAsset(tileJob, composited);
+    emit("completed");
 
     return {
       campaignId,
@@ -236,19 +562,20 @@ export async function generateAsset(
       locale,
       status: "completed",
       location: written.location,
-      headline: copy.headline,
-      cta: copy.cta,
-      imageModel: image.model,
-      copyModel: copy.model,
-      results,
-      // Only include the QA block when SOMETHING fired — a clean tile keeps
-      // the manifest tidy. `results` is always present for stats reasons.
+      // Denormalized from CopyOutcome — reviewer convenience.
+      headline: copyBundle.outcome.headline,
+      cta: copyBundle.outcome.cta,
+      heroModel: heroBundle.outcome.model,
+      copyModel: copyBundle.outcome.model,
       qaFlags:
-        qaFlags.heroPalette || qaFlags.prohibitedWords?.found ? qaFlags : undefined,
+        (qaFlags.heroPalette && !qaFlags.heroPalette.onBrand) ||
+        qaFlags.prohibitedWords?.found
+          ? qaFlags
+          : undefined,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    emit(phase, "failed", { error: message });
+    emit("failed", { error: message });
     return {
       campaignId,
       product: product.name,
@@ -256,11 +583,6 @@ export async function generateAsset(
       locale,
       status: "failed",
       error: message,
-      results,
-      // Preserve any QA flags that fired BEFORE the failure — e.g. copy
-      // succeeded with a prohibited-word flag, then image gen filtered.
-      qaFlags:
-        qaFlags.heroPalette || qaFlags.prohibitedWords?.found ? qaFlags : undefined,
     };
   }
 }
@@ -268,58 +590,115 @@ export async function generateAsset(
 // ── run-level orchestrator ───────────────────────────────────────────────────
 
 /**
- * Run the full brief end-to-end. Emits progress events as it goes and writes
- * `manifest.json` + `stats.json` alongside the per-asset images.
+ * Run the full brief end-to-end. Three phases (hero → copy → tile),
+ * emits progress events as it goes, writes `manifest.json` + `stats.json`
+ * alongside the per-tile PNGs.
  *
- * Sequential in Phase 0 (see file header). Deterministic iteration order
- * (products × ratios × locales as declared in the brief) so demo output is
- * stable and diffable across runs.
+ * Deterministic iteration order (products × locales × ratios as declared
+ * in the brief) so demo output is stable and diffable across runs.
  */
 export async function runCampaign(
   brief: CampaignBrief,
   ctx: RunContext,
   hooks?: RunHooks,
 ): Promise<CampaignRunResult> {
-  const campaignId = `run-${Date.now()}`;
-  const outcomes: TileOutcome[] = [];
+  // Web API passes a pre-allocated UUID; CLI omits it and gets a timestamp ID.
+  const campaignId = ctx.campaignId ?? `run-${Date.now()}`;
 
   // COMPLIANCE-BY-CONSTRUCTION GATE. Build the render pack (logo bytes,
-  // font bytes, palette) once, up front. If the brand doc points at a
-  // missing logo or an unreadable font, the whole run fails HERE with a
-  // specific error — before a single tile can render. No code path below
-  // can produce a "post" without the brand mark, so we don't need a
-  // post-composite compliance scanner for controlled assets. See
-  // core/pipeline/render-pack.ts for the rationale.
+  // font bytes, palette) once up front. Missing logo or unreadable font
+  // fails the whole run HERE with a specific error, before any Bedrock call.
   const pack = await loadRenderPack(ctx.brand);
 
-  // Accept but do not use in Phase 0. Phase 5 replaces the triple-nested loop
-  // below with p-limit(ctx.concurrency) over the Cartesian product.
-  void ctx.concurrency;
+  // Single shared limit across all three phases — prevents the total number
+  // of concurrent Bedrock inflight calls from exceeding ctx.concurrency
+  // regardless of how many products × locales are in the brief.
+  const limit = pLimit(ctx.concurrency);
 
-  for (const product of brief.products) {
-    for (const ratio of brief.aspectRatios) {
-      for (const locale of brief.locales) {
-        const outcome = await generateAsset(
-          { campaignId, product, ratio, locale },
-          brief,
-          ctx,
-          pack,
-          hooks,
-        );
-        outcomes.push(outcome);
-      }
-    }
+  // Key format `<productName>::<locale>` — `::` isn't a valid substring
+  // of a product name or locale token, so no collision.
+  const pairKey = (product: string, locale: Locale) => `${product}::${locale}`;
+
+  // ── Phase A: one hero per product (parallel up to ctx.concurrency) ───
+  const heroBundlesByProduct = new Map<string, HeroBundle>();
+  const heroOutcomes: HeroOutcome[] = [];
+  const heroResults = await Promise.all(
+    brief.products.map((product) =>
+      limit(() => generateHero(product, brief, ctx, campaignId, hooks)),
+    ),
+  );
+  for (const [i, bundle] of heroResults.entries()) {
+    heroBundlesByProduct.set(brief.products[i].name, bundle);
+    heroOutcomes.push(bundle.outcome);
   }
 
-  // Flatten per-leg metric rows across every tile for the run-level stats.
-  const allResults = outcomes.flatMap((o) => o.results);
-  const stats = computeStats(allResults, { manualMinutesPerVariant: ctx.manualMinutesPerVariant });
+  // ── Phase B: one copy per (product, locale) (parallel) ───────────────
+  const copyBundlesByProductLocale = new Map<string, CopyBundle>();
+  const copyOutcomes: CopyOutcome[] = [];
+  const allPairs = brief.products.flatMap((product) =>
+    brief.locales.map((locale) => ({ product, locale })),
+  );
+  const copyResults = await Promise.all(
+    allPairs.map(({ product, locale }) =>
+      limit(() => generateCopy(product, locale, brief, ctx, campaignId, hooks)),
+    ),
+  );
+  for (const [i, bundle] of copyResults.entries()) {
+    const { product, locale } = allPairs[i];
+    copyBundlesByProductLocale.set(pairKey(product.name, locale), bundle);
+    copyOutcomes.push(bundle.outcome);
+  }
+
+  // ── Phase C: tiles — no API calls, crop + composite + persist (parallel) ─
+  // Tile phase has no Bedrock calls; parallelizing it is safe and fast.
+  const allTileInputs = brief.products.flatMap((product) => {
+    const heroBundle = heroBundlesByProduct.get(product.name)!;
+    return brief.locales.flatMap((locale) => {
+      const copyBundle = copyBundlesByProductLocale.get(pairKey(product.name, locale))!;
+      return brief.aspectRatios.map((ratio) => ({ product, ratio, locale, heroBundle, copyBundle }));
+    });
+  });
+  const outcomes = await Promise.all(
+    allTileInputs.map(({ product, ratio, locale, heroBundle, copyBundle }) =>
+      limit(() =>
+        generateTile({ campaignId, product, ratio, locale }, ctx, pack, heroBundle, copyBundle, hooks),
+      ),
+    ),
+  );
+
+  // Metric rows: hero rows (one per successful product hero) + copy
+  // rows (one per successful (product, locale) copy). Tile rows aren't
+  // paid work; they don't contribute cost or latency.
+  const heroMetrics = heroOutcomes
+    .map((h) => h.result)
+    .filter((r): r is AssetResult => !!r);
+  const copyMetrics = copyOutcomes
+    .map((c) => c.result)
+    .filter((r): r is AssetResult => !!r);
+  const allResults = [...heroMetrics, ...copyMetrics];
+
+  const variantsProduced = outcomes.filter((o) => o.status === "completed").length;
+  const variantsPassed = outcomes.filter(
+    (o) =>
+      o.status === "completed" &&
+      (!o.qaFlags?.heroPalette || o.qaFlags.heroPalette.onBrand),
+  ).length;
+  const heroesReused = heroOutcomes.filter((h) => h.reused === true).length;
+
+  const stats = computeStats(allResults, {
+    manualMinutesPerVariant: ctx.manualMinutesPerVariant,
+    variantsProduced,
+    variantsPassed,
+    heroesReused,
+  });
 
   const manifest = {
     campaignId,
     campaignName: brief.campaignName,
     createdAt: new Date().toISOString(),
     brief,
+    heroes: heroOutcomes,
+    copies: copyOutcomes,
     outcomes,
   };
   const { location: manifestPath } = await ctx.store.writeRunFile(
@@ -331,5 +710,15 @@ export async function runCampaign(
     JSON.stringify(stats, null, 2),
   );
 
-  return { campaignId, outcomes, stats, manifestPath, statsPath };
+  return {
+    campaignId,
+    heroes: heroOutcomes,
+    copies: copyOutcomes,
+    outcomes,
+    stats,
+    manifestPath,
+    statsPath,
+    heroBundles: heroBundlesByProduct,
+    copyBundles: copyBundlesByProductLocale,
+  };
 }
