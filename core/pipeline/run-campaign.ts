@@ -1,12 +1,14 @@
 /**
- * The pipeline. THREE-PHASE from the Phase 3+ copy refactor onward:
+ * The pipeline. THREE STAGES per product, from the Phase 3+ copy refactor
+ * onward, run as a PER-PRODUCT PIPELINE (not a global barrier across all
+ * products — see `runCampaign`'s own doc comment for why):
  *
- *   A) HERO PHASE — generate ONE wide 16:9 hero per PRODUCT (see
+ *   A) HERO STAGE — generate ONE wide 16:9 hero per PRODUCT (see
  *      `aspect-ratios.ts::HERO_SOURCE_RATIO`). Expensive; cached
  *      in-process. Reuse-first via `tryReuseHero`. Hero QA (palette
  *      drift) runs once here, not per tile.
  *
- *   B) COPY PHASE — generate ONE headline+CTA per (product × LOCALE).
+ *   B) COPY STAGE — generate ONE headline+CTA per (product × LOCALE).
  *      Copy is CONTENT (product × audience × language); ratio only
  *      affects how it's placed, so we call Claude once per (product,
  *      locale) and reuse those strings across all three ratios. Kills
@@ -14,10 +16,10 @@
  *      three subtly different English headlines for the same product.
  *      Prohibited-word QA runs here.
  *
- *   C) TILE PHASE — for each (product × ratio × locale): crop the
+ *   C) TILE STAGE — for each (product × ratio × locale): crop the
  *      cached hero to the target ratio via a deterministic focal-point
  *      crop (see `crop.ts`), fetch the cached copy for (product,
- *      locale), composite, persist. NO API CALLS in this phase — pure
+ *      locale), composite, persist. NO API CALLS in this stage — pure
  *      pixel work.
  *
  * COST MATH (sample brief: 2 products × 3 ratios × 3 locales):
@@ -38,11 +40,14 @@
  * share it; the other 6 tiles for that product ship unaffected. One
  * bad tile never sinks an otherwise-good run.
  *
- * PARALLEL EXECUTION: Phase 5 wires p-limit across all three phases with
- * a single shared limit so the total concurrent Bedrock calls never exceeds
+ * PARALLEL EXECUTION: p-limit wraps every hero/copy/tile call in the run —
+ * one shared limit — so the total concurrent Bedrock calls never exceeds
  * `ctx.concurrency` regardless of how many products × locales are in the
- * brief. Tile phase has no API calls; it parallelizes freely within the
- * same limit (pixel work, not Bedrock work).
+ * brief. Tile calls share the same limit even though they're pixel work,
+ * not Bedrock work, to bound concurrent Sharp operations too. Different
+ * PRODUCTS pipeline concurrently against each other (see `runCampaign`);
+ * within one product, hero → copy → tile still runs in that dependency
+ * order since each stage needs the previous stage's output.
  *
  * DEFENSIBILITY: every branch, every default, every knob has a comment
  * explaining what it does and why. No hidden constants; no magic ordering.
@@ -625,12 +630,30 @@ export async function generateTile(
 // ── run-level orchestrator ───────────────────────────────────────────────────
 
 /**
- * Run the full brief end-to-end. Three phases (hero → copy → tile),
- * emits progress events as it goes, writes `manifest.json` + `stats.json`
- * alongside the per-tile PNGs.
+ * Run the full brief end-to-end. Pipelines PER PRODUCT (hero → that
+ * product's copies → that product's tiles), with different products'
+ * pipelines running concurrently against each other under one shared
+ * concurrency limit. Emits progress events as it goes, writes
+ * `manifest.json` + `stats.json` alongside the per-tile PNGs.
  *
- * Deterministic iteration order (products × locales × ratios as declared
- * in the brief) so demo output is stable and diffable across runs.
+ * WHY per-product pipelining (not three global barrier-synced phases):
+ * an earlier version ran ALL heroes via one `Promise.all`, THEN all
+ * copies via another, THEN all tiles via a third — three synchronized
+ * "waves". Real (and even fake) provider latency is similar across
+ * same-phase calls, so within a wave every item tended to flip from
+ * "running" to "done" within the same short window, and the WHOLE next
+ * wave was blocked on the slowest item of the previous one even though
+ * per-product work has no cross-product dependency. Pipelining per
+ * product removes that artificial barrier: product A's copy calls can
+ * start the instant product A's hero finishes, without waiting on
+ * product B's hero. onProgress events now land staggered across the
+ * run's real wall-clock shape instead of bursting in three synchronized
+ * batches — this is the same event, just no longer gated on unrelated work.
+ *
+ * Final result arrays/maps are reassembled in brief-declared order below
+ * (Array.map/flatMap preserve index order regardless of which promise
+ * settles first), so manifest ordering is unaffected by this — only the
+ * WALL-CLOCK SHAPE of the run changes, not its output.
  */
 export async function runCampaign(
   brief: CampaignBrief,
@@ -645,61 +668,73 @@ export async function runCampaign(
   // fails the whole run HERE with a specific error, before any Bedrock call.
   const pack = await loadRenderPack(ctx.brand);
 
-  // Single shared limit across all three phases — prevents the total number
-  // of concurrent Bedrock inflight calls from exceeding ctx.concurrency
-  // regardless of how many products × locales are in the brief.
+  // Single shared limit across every hero/copy/tile call in the run —
+  // prevents the total number of concurrent Bedrock-inflight (or, for
+  // tiles, Sharp-inflight) calls from exceeding ctx.concurrency regardless
+  // of how many products × locales × ratios are in the brief, or how many
+  // per-product pipelines happen to be racing each other at once.
   const limit = pLimit(ctx.concurrency);
 
   // Key format `<productName>::<locale>` — `::` isn't a valid substring
   // of a product name or locale token, so no collision.
   const pairKey = (product: string, locale: Locale) => `${product}::${locale}`;
 
-  // ── Phase A: one hero per product (parallel up to ctx.concurrency) ───
+  // ── Per-product pipeline, all products racing concurrently ───────────
+  const perProduct = await Promise.all(
+    brief.products.map(async (product) => {
+      const heroBundle = await limit(() =>
+        generateHero(product, brief, ctx, campaignId, hooks),
+      );
+
+      // This product's locale copies start as soon as ITS hero is ready —
+      // not gated on any other product's hero.
+      const copyBundles = await Promise.all(
+        brief.locales.map((locale) =>
+          limit(() => generateCopy(product, locale, brief, ctx, campaignId, hooks)),
+        ),
+      );
+
+      // This product's tiles (no API calls — pure crop + composite) start
+      // as soon as ITS copies are ready.
+      const tileOutcomes = await Promise.all(
+        brief.locales.flatMap((locale, li) =>
+          brief.aspectRatios.map((ratio) =>
+            limit(() =>
+              generateTile(
+                { campaignId, product, ratio, locale },
+                ctx,
+                pack,
+                heroBundle,
+                copyBundles[li],
+                hooks,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      return { product, heroBundle, copyBundles, tileOutcomes };
+    }),
+  );
+
+  // ── Reassemble flat, brief-ordered results + lookup maps ─────────────
   const heroBundlesByProduct = new Map<string, HeroBundle>();
   const heroOutcomes: HeroOutcome[] = [];
-  const heroResults = await Promise.all(
-    brief.products.map((product) =>
-      limit(() => generateHero(product, brief, ctx, campaignId, hooks)),
-    ),
-  );
-  for (const [i, bundle] of heroResults.entries()) {
-    heroBundlesByProduct.set(brief.products[i].name, bundle);
-    heroOutcomes.push(bundle.outcome);
-  }
-
-  // ── Phase B: one copy per (product, locale) (parallel) ───────────────
   const copyBundlesByProductLocale = new Map<string, CopyBundle>();
   const copyOutcomes: CopyOutcome[] = [];
-  const allPairs = brief.products.flatMap((product) =>
-    brief.locales.map((locale) => ({ product, locale })),
-  );
-  const copyResults = await Promise.all(
-    allPairs.map(({ product, locale }) =>
-      limit(() => generateCopy(product, locale, brief, ctx, campaignId, hooks)),
-    ),
-  );
-  for (const [i, bundle] of copyResults.entries()) {
-    const { product, locale } = allPairs[i];
-    copyBundlesByProductLocale.set(pairKey(product.name, locale), bundle);
-    copyOutcomes.push(bundle.outcome);
-  }
+  const outcomes: TileOutcome[] = [];
 
-  // ── Phase C: tiles — no API calls, crop + composite + persist (parallel) ─
-  // Tile phase has no Bedrock calls; parallelizing it is safe and fast.
-  const allTileInputs = brief.products.flatMap((product) => {
-    const heroBundle = heroBundlesByProduct.get(product.name)!;
-    return brief.locales.flatMap((locale) => {
-      const copyBundle = copyBundlesByProductLocale.get(pairKey(product.name, locale))!;
-      return brief.aspectRatios.map((ratio) => ({ product, ratio, locale, heroBundle, copyBundle }));
+  for (const { product, heroBundle, copyBundles, tileOutcomes } of perProduct) {
+    heroBundlesByProduct.set(product.name, heroBundle);
+    heroOutcomes.push(heroBundle.outcome);
+
+    brief.locales.forEach((locale, li) => {
+      copyBundlesByProductLocale.set(pairKey(product.name, locale), copyBundles[li]);
+      copyOutcomes.push(copyBundles[li].outcome);
     });
-  });
-  const outcomes = await Promise.all(
-    allTileInputs.map(({ product, ratio, locale, heroBundle, copyBundle }) =>
-      limit(() =>
-        generateTile({ campaignId, product, ratio, locale }, ctx, pack, heroBundle, copyBundle, hooks),
-      ),
-    ),
-  );
+
+    outcomes.push(...tileOutcomes);
+  }
 
   // Metric rows: hero rows (one per successful product hero) + copy
   // rows (one per successful (product, locale) copy). Tile rows aren't
