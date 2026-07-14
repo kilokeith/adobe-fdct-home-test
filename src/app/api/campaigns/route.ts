@@ -13,16 +13,15 @@
  * database. For the POC scale (tens of campaigns) scanning manifests is
  * fast enough; at production scale swap in DynamoDB.
  */
-import path from "path";
-import fs from "fs";
 import { NextRequest } from "next/server";
 import { CampaignBriefSchema } from "../../../../core/schema/campaign.schema";
-import { BrandGuidelinesSchema } from "../../../../core/schema/brand-guidelines.schema";
 import { loadEnv } from "../../../../core/config/env";
 import { makeProviders } from "../../../../core/providers/factory";
 import { makeStore } from "../../../../core/storage/factory";
 import { loadRenderPack } from "../../../../core/pipeline/render-pack";
 import { registerJob } from "../../lib/job-store";
+import { loadGlobalBrandGuidelines } from "../../lib/global-brand";
+import { campaignRunScope } from "../../lib/campaign-store-scope";
 
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
@@ -43,17 +42,27 @@ export async function POST(req: NextRequest) {
     );
   }
   const brief = briefResult.data;
+  const env = loadEnv();
 
-  // Brand guidelines live at ./examples/brand-guidelines.json relative to
-  // the project root. In Next.js, process.cwd() is the project root.
-  const brandPath = path.join(process.cwd(), "examples", "brand-guidelines.json");
-  let brandRaw: unknown;
+  // ── Brand guidelines: snapshot the GLOBAL template, don't reference it ──
+  // Deep-copy (structuredClone, not just "a freshly-parsed object") is
+  // deliberate: `brand` becomes THIS campaign's own record from this point
+  // on. If we held a reference to a shared/cached global object instead, a
+  // later edit to the global template (or a future refactor that caches
+  // `loadGlobalBrandGuidelines`'s result across requests) could silently
+  // change what an ALREADY-RUNNING OR ALREADY-SAVED campaign renders with.
+  // Revisitability requires the opposite guarantee: a saved campaign must
+  // render identically later even if the global guidelines change
+  // afterward — see AGENTS.md and the README's two-tier guidelines section.
+  let brand;
   try {
-    brandRaw = JSON.parse(fs.readFileSync(brandPath, "utf-8"));
-  } catch {
-    return Response.json({ error: "Brand guidelines not found" }, { status: 500 });
+    brand = structuredClone((await loadGlobalBrandGuidelines(env)).brand);
+  } catch (err) {
+    return Response.json(
+      { error: `Could not load global brand guidelines: ${err instanceof Error ? err.message : String(err)}` },
+      { status: 500 },
+    );
   }
-  const brand = BrandGuidelinesSchema.parse(brandRaw);
 
   // Fail fast: render pack validates logo + fonts exist before any Bedrock
   // call. If this throws the job is never registered.
@@ -67,14 +76,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const env = loadEnv();
   const { image, copy } = makeProviders(env);
 
-  // runScope is the UUID itself — no path wrapping. For S3 this gives the
-  // clean key structure `${S3_PREFIX}${campaignId}/manifest.json`; for FS
-  // (dev fallback) it writes to `./${campaignId}/` at project root.
+  // For S3 this gives the clean key structure
+  // `${S3_PREFIX}${campaignId}/manifest.json`; for FS (dev fallback) it
+  // writes to `./out/campaigns/${campaignId}/`, matching the CLI's layout —
+  // see campaignRunScope.
   const { store } = makeStore(env, {
-    runScope: campaignId,
+    runScope: campaignRunScope(env, campaignId),
     assetsScope: `./examples/assets`,
   });
 
@@ -91,7 +100,10 @@ export async function POST(req: NextRequest) {
 
   registerJob(campaignId, { brief, ctx, pack });
 
-  return Response.json({ campaignId });
+  // Echo the resolved snapshot so the client can cache it immediately
+  // (mirrors how it already caches the brief) — this is the ONLY moment the
+  // client learns what guidelines this campaign actually got.
+  return Response.json({ campaignId, brand });
 }
 
 // ── GET /api/campaigns — list saved campaigns ────────────────────────────────

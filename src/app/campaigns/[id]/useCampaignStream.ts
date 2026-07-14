@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { CampaignBrief } from "../../../../core/schema/campaign.schema";
+import type { BrandGuidelines } from "../../../../core/schema/brand-guidelines.schema";
 import type { HeroPaletteFlag } from "../../../../core/qa/hero-palette-check";
 import type { ProhibitedWordFlag } from "../../../../core/qa/prohibited-word-check";
 
@@ -67,6 +68,10 @@ export interface RunResult {
 /** Shape returned by GET /api/campaigns/[id]/manifest */
 interface ManifestResponse {
   brief: CampaignBrief;
+  /** Absent for campaigns saved before guidelines snapshots shipped, or a
+   *  run that finished but was never explicitly Saved (guidelines.json only
+   *  gets written on Save — see that route). */
+  brand?: BrandGuidelines;
   outcomes: Array<{
     product: string;
     ratio: string;
@@ -90,6 +95,7 @@ export function useCampaignStream(campaignId: string, enabled: boolean) {
   const [events, setEvents] = useState<Record<string, AssetEvent>>({});
   const [runResult, setRunResult] = useState<RunResult | null>(null);
   const [brief, setBrief] = useState<CampaignBrief | null>(null);
+  const [brand, setBrand] = useState<BrandGuidelines | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Guard against running the S3 manifest fetch more than once per mount.
   const s3Tried = useRef(false);
@@ -114,6 +120,7 @@ export function useCampaignStream(campaignId: string, enabled: boolean) {
           if (!data) return;
 
           setBrief(data.brief);
+          if (data.brand) setBrand(data.brand);
 
           // Build events map from the manifest outcomes.
           const evts: Record<string, AssetEvent> = {};
@@ -210,5 +217,5 @@ export function useCampaignStream(campaignId: string, enabled: boolean) {
     return () => es.close();
   }, [campaignId, enabled, runResult]);
 
-  return { events, runResult, brief, error };
+  return { events, runResult, brief, brand, error };
 }

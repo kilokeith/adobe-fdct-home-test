@@ -17,6 +17,7 @@
 import { loadEnv } from "../../../../../../../core/config/env";
 import { makeStore } from "../../../../../../../core/storage/factory";
 import { getJob } from "../../../../../lib/job-store";
+import { campaignRunScope } from "../../../../../lib/campaign-store-scope";
 
 export async function GET(
   _req: Request,
@@ -45,7 +46,7 @@ export async function GET(
   // since the local files may be gone.
   const env = loadEnv();
   const { store } = makeStore(env, {
-    runScope: id,
+    runScope: campaignRunScope(env, id),
     assetsScope: "./examples/assets",
   });
   const bytes = await store.get(key);

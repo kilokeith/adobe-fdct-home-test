@@ -11,7 +11,7 @@
 :root {
   --background: #ffffff;
   --foreground: #171717;
-  --brand-red: #FA0C00;
+  --brand-red: #fa0c00;
 }
 
 @theme inline {
@@ -30,6 +30,7 @@
   :root {
     --background: #0a0a0a;
     --foreground: #ededed;
+    --brand-red: #fa0c00;
   }
 }
 
@@ -46,6 +47,20 @@ body {
  */
 .field-input {
   @apply w-full border border-zinc-300 rounded-md px-3 py-2 text-sm
-    focus:outline-none focus:ring-2 focus:ring-[#FA0C00] focus:border-transparent
+    focus:outline-none focus:ring-2 focus:ring-brand-red focus:border-transparent
     placeholder:text-zinc-400 resize-none;
+}
+
+button {
+  @apply rounded-md px-3 py-2 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-brand-red focus:ring-offset-2;
+  /* cursor on hover: pointer; */
+  @apply hover:cursor-pointer;
+}
+
+input[type="text"],
+input[type="email"],
+input[type="password"],
+textarea {
+  /* placeholder text color */
+  @apply placeholder:text-zinc-400;
 }

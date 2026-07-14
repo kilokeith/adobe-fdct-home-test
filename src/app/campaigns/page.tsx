@@ -6,38 +6,10 @@
  * to create their first campaign.
  */
 import Link from "next/link";
-import type { CampaignSummary } from "../api/campaigns/route";
-
-async function getCampaigns(): Promise<CampaignSummary[]> {
-  try {
-    // Absolute URL required for server-side fetch in Next.js App Router.
-    const base =
-      process.env.NEXT_PUBLIC_APP_URL ??
-      (process.env.VERCEL_URL
-        ? `https://${process.env.VERCEL_URL}`
-        : "http://localhost:3000");
-    const res = await fetch(`${base}/api/campaigns`, {
-      cache: "no-store", // always fresh — new campaigns must appear immediately
-    });
-    if (!res.ok) return [];
-    return res.json() as Promise<CampaignSummary[]>;
-  } catch {
-    return [];
-  }
-}
-
-function formatDate(iso: string) {
-  return new Date(iso).toLocaleString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
+import { getSavedCampaigns, formatCampaignDate } from "@/lib/campaigns";
 
 export default async function CampaignsPage() {
-  const campaigns = await getCampaigns();
+  const campaigns = await getSavedCampaigns();
 
   return (
     <div className="min-h-screen bg-zinc-50">
@@ -80,7 +52,7 @@ export default async function CampaignsPage() {
                         {c.campaignName}
                       </span>
                       <span className="text-xs text-zinc-400">
-                        {formatDate(c.createdAt)}
+                        {formatCampaignDate(c.createdAt)}
                       </span>
                     </div>
                     <div className="flex items-center gap-4 shrink-0 text-xs text-zinc-500">

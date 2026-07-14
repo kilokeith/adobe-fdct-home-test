@@ -16,6 +16,7 @@ import { loadEnv } from "../../../../../../core/config/env";
 import { makeStore } from "../../../../../../core/storage/factory";
 import { slug } from "../../../../../../core/storage/fs-store";
 import type { HeroOutcome, CopyOutcome, TileOutcome } from "../../../../../../core/pipeline/run-campaign";
+import { campaignRunScope } from "../../../../lib/campaign-store-scope";
 
 export const dynamic = "force-dynamic";
 
@@ -25,7 +26,10 @@ export async function GET(
 ) {
   const { id } = await params;
   const env = loadEnv();
-  const { store } = makeStore(env, { runScope: id, assetsScope: "./examples/assets" });
+  const { store } = makeStore(env, {
+    runScope: campaignRunScope(env, id),
+    assetsScope: "./examples/assets",
+  });
 
   const manifestBytes = await store.get("manifest.json");
   if (!manifestBytes) {
@@ -33,6 +37,11 @@ export async function GET(
   }
 
   const statsBytes = await store.get("stats.json");
+  // Present only for campaigns saved after guidelines snapshots shipped, or
+  // any campaign saved at least once since — absent for older saves or a
+  // run that finished but was never explicitly Saved. Cold-load callers
+  // (CampaignView) must tolerate `brand: undefined`.
+  const guidelinesBytes = await store.get("guidelines.json");
 
   const manifest = JSON.parse(manifestBytes.toString("utf-8")) as {
     campaignId: string;
@@ -59,6 +68,7 @@ export async function GET(
 
   return Response.json({
     brief: manifest.brief,
+    brand: guidelinesBytes ? JSON.parse(guidelinesBytes.toString("utf-8")) : undefined,
     outcomes: outcomesWithUrls,
     heroes: manifest.heroes,
     copies: manifest.copies,

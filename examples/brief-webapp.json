@@ -1,0 +1,25 @@
+{
+  "campaignName": "Candy Bar Crush",
+  "products": [
+    {
+      "name": "Jackfruit Joy Bar",
+      "description": "A close-up of a Jackfruit Joy Bar with a bite taken out, revealing the gooey caramel and nut filling, set against a vibrant tropical background with palm leaves and sunlight, evoking a sense of indulgence and adventure.",
+      "assetHint": null
+    },
+    {
+      "name": "Sunshine Crunch",
+      "description": "A bright and cheerful image of a Sunshine Crunch bar, with its golden wrapper partially peeled back to reveal the crunchy texture inside, placed on a sunny picnic blanket with fresh fruit and a clear blue sky in the background, conveying a sense of fun and energy.",
+      "assetHint": null
+    },
+    {
+      "name": "Pineapple Paradise Bites",
+      "description": "A close-up of Pineapple Paradise Bites with an Asian tropical background, highlighting the juicy pineapple filling in little crunch bites, evoking a sense of exotic indulgence and adventure.",
+      "assetHint": null
+    }
+  ],
+  "targetRegion": "Mexico and Quebec",
+  "targetAudience": "Asian Gen Z and Gen Alpha who are health-conscious and socially active, seeking unique and flavorful snack experiences",
+  "campaignMessage": "The Summer of Crunch is Here!",
+  "locales": ["en", "es", "fr"],
+  "aspectRatios": ["1:1", "9:16", "16:9"]
+}

@@ -22,17 +22,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { parse as parseYaml } from "yaml";
-import {
-  CampaignBriefSchema,
-  type CampaignBrief,
-} from "../../../../core/schema/campaign.schema";
-import {
-  SUPPORTED_LOCALES,
-  type Locale,
-  suggestLocales,
-} from "../../../../core/config/region-locale-map";
+import { CampaignBriefSchema, type CampaignBrief } from "../../../../core/schema/campaign.schema";
+import { SUPPORTED_LOCALES, type Locale, suggestLocales } from "../../../../core/config/region-locale-map";
 import { ASPECT_RATIOS, type Ratio } from "../../../../core/config/aspect-ratios";
+import type { BrandGuidelines } from "../../../../core/schema/brand-guidelines.schema";
 import { saveDraft, loadDraft, clearDraft, saveCampaignBrief } from "@/lib/brief-storage";
+import { saveCampaignGuidelines } from "@/lib/guidelines-storage";
 
 // ── Local shape for the products array before validation ──────────────────
 type ProductDraft = { name: string; description: string; assetHint: string };
@@ -59,17 +54,12 @@ export function BriefForm() {
 
   // ── Form state ──────────────────────────────────────────────────────────
   const [campaignName, setCampaignName] = useState("");
-  const [products, setProducts] = useState<ProductDraft[]>([
-    { ...BLANK_PRODUCT },
-    { ...BLANK_PRODUCT },
-  ]);
+  const [products, setProducts] = useState<ProductDraft[]>([{ ...BLANK_PRODUCT }, { ...BLANK_PRODUCT }]);
   const [targetRegion, setTargetRegion] = useState("");
   const [targetAudience, setTargetAudience] = useState("");
   const [campaignMessage, setCampaignMessage] = useState("");
   const [locales, setLocales] = useState<Set<Locale>>(new Set(["en"]));
-  const [aspectRatios, setAspectRatios] = useState<Set<Ratio>>(
-    new Set(ASPECT_RATIOS),
-  );
+  const [aspectRatios, setAspectRatios] = useState<Set<Ratio>>(new Set(ASPECT_RATIOS));
 
   // ── UI state ─────────────────────────────────────────────────────────────
   const [submitErrors, setSubmitErrors] = useState<string[]>([]);
@@ -120,16 +110,7 @@ export function BriefForm() {
       locales: canonicalLocales(locales),
       aspectRatios: canonicalRatios(aspectRatios),
     });
-  }, [
-    hydrated,
-    campaignName,
-    products,
-    targetRegion,
-    targetAudience,
-    campaignMessage,
-    locales,
-    aspectRatios,
-  ]);
+  }, [hydrated, campaignName, products, targetRegion, targetAudience, campaignMessage, locales, aspectRatios]);
 
   // ── Locale suggestions when region/audience change ───────────────────────
   useEffect(() => {
@@ -186,19 +167,13 @@ export function BriefForm() {
         parsed = parseYaml(text);
       }
     } catch (err) {
-      setUploadError(
-        `Parse error: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      setUploadError(`Parse error: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
 
     const result = CampaignBriefSchema.safeParse(parsed);
     if (!result.success) {
-      setUploadError(
-        result.error.issues
-          .map((i) => `${i.path.join(".")}: ${i.message}`)
-          .join(" · "),
-      );
+      setUploadError(result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(" · "));
       return;
     }
 
@@ -243,14 +218,13 @@ export function BriefForm() {
 
     const result = CampaignBriefSchema.safeParse(buildBrief());
     if (!result.success) {
-      setSubmitErrors(
-        result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`),
-      );
+      setSubmitErrors(result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`));
       return;
     }
 
     const id = crypto.randomUUID();
     setSubmitting(true);
+    let brand: BrandGuidelines | undefined;
     try {
       const res = await fetch("/api/campaigns", {
         method: "POST",
@@ -258,10 +232,17 @@ export function BriefForm() {
         body: JSON.stringify({ campaignId: id, brief: result.data }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({})) as { error?: string };
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
         setSubmitErrors([err.error ?? `Server error ${res.status}`]);
         return;
       }
+      // Server resolved the campaign's brand-guidelines SNAPSHOT (deep-copied
+      // from the global template at creation — see POST /api/campaigns) and
+      // echoes it back here, since this is the only moment the client learns
+      // what it is. Cache it now so CampaignView's guidelines editor has
+      // something to show immediately, same as the brief.
+      const data = (await res.json()) as { brand?: BrandGuidelines };
+      brand = data.brand;
     } catch (err) {
       setSubmitErrors([err instanceof Error ? err.message : "Network error"]);
       return;
@@ -270,44 +251,32 @@ export function BriefForm() {
     }
 
     saveCampaignBrief(id, result.data);
+    if (brand) saveCampaignGuidelines(id, brand);
     clearDraft();
     router.push(`/campaigns/${id}`);
   };
 
-  const variantCount =
-    products.length * aspectRatios.size * locales.size;
+  const variantCount = products.length * aspectRatios.size * locales.size;
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-8">
+    <form onSubmit={handleSubmit} className="flex flex-col gap-8 text-zinc-500">
       {/* ── Upload alternative ─────────────────────────────────────────── */}
       <section className="flex flex-col gap-3">
         <SectionLabel>Upload brief (JSON / YAML)</SectionLabel>
         <div className="flex items-center gap-3 flex-wrap">
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".json,.yaml,.yml"
-            className="hidden"
-            onChange={handleUpload}
-          />
+          <input ref={fileRef} type="file" accept=".json,.yaml,.yml" className="hidden" onChange={handleUpload} />
           <button
             type="button"
             onClick={() => fileRef.current?.click()}
-            className="px-4 py-2 text-sm border border-zinc-300 rounded-md hover:bg-zinc-50 transition-colors"
+            className="px-4 py-2 text-sm text-zinc-500 border border-zinc-300 rounded-md hover:bg-zinc-50 transition-colors"
           >
             Choose file…
           </button>
-          {uploadFileName && (
-            <span className="text-sm text-zinc-500">{uploadFileName} — populated below</span>
-          )}
-          {!uploadFileName && (
-            <span className="text-sm text-zinc-400">or fill the form below</span>
-          )}
+          {uploadFileName && <span className="text-sm text-zinc-500">{uploadFileName} — populated below</span>}
+          {!uploadFileName && <span className="text-sm text-zinc-500">or fill the form below</span>}
         </div>
         {uploadError && (
-          <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2">
-            {uploadError}
-          </p>
+          <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2">{uploadError}</p>
         )}
       </section>
 
@@ -328,30 +297,23 @@ export function BriefForm() {
       {/* ── Products ──────────────────────────────────────────────────── */}
       <section className="flex flex-col gap-4">
         <div className="flex items-center justify-between">
-          <SectionLabel>Products <span className="font-normal text-zinc-400">(min 2)</span></SectionLabel>
-          <button
-            type="button"
-            onClick={addProduct}
-            className="text-sm text-brand-red hover:underline"
-          >
+          <SectionLabel>
+            Products <span className="font-normal text-zinc-500">(min 2)</span>
+          </SectionLabel>
+          <button type="button" onClick={addProduct} className="text-sm text-brand-red hover:underline">
             + Add product
           </button>
         </div>
 
         {products.map((p, i) => (
-          <div
-            key={i}
-            className="border border-zinc-200 rounded-lg p-4 flex flex-col gap-3"
-          >
+          <div key={i} className="border border-zinc-200 rounded-lg p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-zinc-500">
-                Product {i + 1}
-              </span>
+              <span className="text-sm font-medium text-zinc-500">Product {i + 1}</span>
               {products.length > 2 && (
                 <button
                   type="button"
                   onClick={() => removeProduct(i)}
-                  className="text-xs text-zinc-400 hover:text-red-600 transition-colors"
+                  className="text-xs text-zinc-500 hover:text-red-600 transition-colors hover:cursor-pointer"
                 >
                   Remove
                 </button>
@@ -433,9 +395,8 @@ export function BriefForm() {
       <section className="flex flex-col gap-2">
         <SectionLabel>Locales</SectionLabel>
         {suggestedLocales.length > 0 && targetRegion && (
-          <p className="text-xs text-zinc-400">
-            ★ Suggested for &quot;{targetRegion}&quot;:{" "}
-            {suggestedLocales.map((l) => LOCALE_LABELS[l]).join(", ")}
+          <p className="text-xs text-zinc-500">
+            ★ Suggested for &quot;{targetRegion}&quot;: {suggestedLocales.map((l) => LOCALE_LABELS[l]).join(", ")}
           </p>
         )}
         <div className="flex flex-wrap gap-4">
@@ -447,13 +408,11 @@ export function BriefForm() {
                   type="checkbox"
                   checked={locales.has(locale)}
                   onChange={() => toggleLocale(locale)}
-                  className="w-4 h-4 accent-[#FA0C00]"
+                  className="w-4 h-4 accent-brand-red"
                 />
-                <span className={isSuggested ? "font-medium" : ""}>
+                <span className={isSuggested ? "font-medium text-zinc-500" : "text-zinc-500"}>
                   {LOCALE_LABELS[locale]}
-                  {isSuggested && (
-                    <span className="ml-1 text-xs text-zinc-400">★</span>
-                  )}
+                  {isSuggested && <span className="ml-1 text-xs text-zinc-500">★</span>}
                 </span>
               </label>
             );
@@ -466,12 +425,12 @@ export function BriefForm() {
         <SectionLabel>Aspect ratios</SectionLabel>
         <div className="flex flex-wrap gap-4">
           {ASPECT_RATIOS.map((ratio) => (
-            <label key={ratio} className="flex items-center gap-2 text-sm cursor-pointer">
+            <label key={ratio} className="flex items-center gap-2 text-sm cursor-pointer text-zinc-500">
               <input
                 type="checkbox"
                 checked={aspectRatios.has(ratio)}
                 onChange={() => toggleRatio(ratio)}
-                className="w-4 h-4 accent-[#FA0C00]"
+                className="w-4 h-4 accent-brand-red"
               />
               {RATIO_LABELS[ratio]}
             </label>
@@ -482,9 +441,7 @@ export function BriefForm() {
       {/* ── Validation errors ─────────────────────────────────────────── */}
       {submitErrors.length > 0 && (
         <div className="bg-red-50 border border-red-200 rounded-md p-3">
-          <p className="text-sm font-medium text-red-700 mb-1">
-            Fix before continuing:
-          </p>
+          <p className="text-sm font-medium text-red-700 mb-1">Fix before continuing:</p>
           <ul className="text-sm text-red-600 list-disc list-inside space-y-0.5">
             {submitErrors.map((err, i) => (
               <li key={i}>{err}</li>
@@ -502,9 +459,8 @@ export function BriefForm() {
         >
           {submitting ? "Starting…" : "Generate campaign →"}
         </button>
-        <span className="text-xs text-zinc-400">
-          {products.length} products × {aspectRatios.size} ratios ×{" "}
-          {locales.size} locales ={" "}
+        <span className="text-xs text-zinc-500">
+          {products.length} products × {aspectRatios.size} ratios × {locales.size} locales ={" "}
           <strong className="text-zinc-600">{variantCount} variants</strong>
         </span>
       </div>
@@ -535,20 +491,10 @@ function canonicalRatios(s: Set<Ratio>): Ratio[] {
 }
 
 function SectionLabel({ children }: { children: React.ReactNode }) {
-  return (
-    <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-500">
-      {children}
-    </h2>
-  );
+  return <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-500">{children}</h2>;
 }
 
-function Field({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex flex-col gap-1">
       <label className="text-sm font-medium text-zinc-700">{label}</label>

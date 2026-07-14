@@ -35,7 +35,14 @@ close to any real brand color) — without spending anything.
 ### CLI (this is the assignment's core, standalone)
 
 ```
-pnpm run cli generate --brief ./examples/brief.json --assets ./examples/assets --out ./out
+pnpm run cli generate \
+--brief ./examples/brief.json \
+--brand ./examples/brand-guidelines.json \
+--assets ./examples/assets \
+--out ./out
+
+# or without assets or brand guidelines
+pnpm run cli generate --brief ./examples/brief.json --out ./out
 ```
 
 > **No `--` before `generate`.** `pnpm run cli -- generate ...` looks like
@@ -50,7 +57,8 @@ pnpm run cli generate --brief ./examples/brief.json --assets ./examples/assets -
 
 Outputs `out/campaigns/<campaignId>/<product-slug>/<ratio>/<locale>.png` +
 `_hero/<product-slug>/` (diagnostic pre-composite crops) + `manifest.json`
-+ `stats.json`, all under `out/campaigns/<campaignId>/`.
+
+- `stats.json`, all under `out/campaigns/<campaignId>/`.
 
 ### Web app
 
@@ -61,6 +69,8 @@ pnpm run dev   # sign in via Cognito if configured, build/upload a brief, genera
 Open http://localhost:3000. The saved-campaigns list at `/campaigns` only
 shows anything if `STORAGE_DRIVER=s3` is set (see `.env.example`) — the FS
 driver has no cross-run index, by design (see Assumptions & limitations).
+`/brand` edits the global brand-guidelines template new campaigns inherit —
+see "Brand guidelines" below for the full model.
 
 ## Example input / output
 
@@ -246,6 +256,51 @@ AWS credentials" above):
   random `seedOverride` for that one call only, so Regenerate always
   changes the result while the original run stays reproducible.
 
+## Brand guidelines: global template + per-campaign snapshots
+
+Brand guidelines are a two-tier model, web-app-only (the CLI just takes
+`--brand <path>` directly — see Quickstart):
+
+- **Global default** — one template at a fixed key, `/brand` in the web app
+  to view/edit it. Reuses the same `AssetStore` abstraction every campaign
+  uses via a reserved pseudo-campaign-ID scope (`makeStore(env, { runScope:
+  "brand" })`), landing at `${S3_PREFIX}brand/guidelines.json` — no new
+  storage interface needed for it. Falls back to the bundled
+  `examples/brand-guidelines.json` if nothing's been explicitly saved yet.
+  Saving is a deliberate, confirmed action (the `/brand` page requires
+  checking "I understand this affects future campaigns" before it'll PUT) —
+  it never touches an existing campaign.
+- **Per-campaign snapshot** — at campaign creation, the pipeline
+  `structuredClone`s the CURRENT global template into that campaign's own
+  `RunContext.brand`. Deep-copy, not a reference: a saved campaign must
+  render identically later even if the global template changes afterward —
+  that's the whole point of a snapshot model, and `POST /api/campaigns`'s
+  doc-comment spells out why a shared/cached reference would have quietly
+  broken that guarantee. The snapshot is editable from the campaign's own
+  page (same schema-validated form as `/brand`, reused as a component) —
+  edits there only ever touch that one campaign.
+
+**Where each tier lives, and when it moves:**
+
+| | Global template | Campaign snapshot (in-memory) | Campaign snapshot (persisted) |
+|---|---|---|---|
+| Location | `brand/guidelines.json` on S3 | `job.ctx.brand` in the job store | `<campaignId>/guidelines.json` on S3 |
+| Written by | `PUT /api/brand-guidelines` (explicit, confirmed) | Campaign creation (clone of global) + `PATCH /api/campaigns/[id]/guidelines` (an edit) | `POST /api/campaigns/[id]/save` (writes whatever's currently in `job.ctx.brand`) |
+| Read by | `/brand` page, campaign creation | Regenerate, the compositor, QA checks | Cold-load (`GET /api/campaigns/[id]/manifest`, e.g. after a server restart) |
+
+`/core` is untouched by any of this — `RunContext.brand: BrandGuidelines`
+was already a plain input before this feature existed (the CLI has always
+passed one in directly); the two-tier model is entirely a web-host-layer
+concern layered on top, matching the localStorage-working-state /
+S3-finalized split used everywhere else in the app: a campaign's guidelines
+edits are local (`PATCH`, no S3 write) until the campaign is explicitly
+Saved, exactly like the brief itself.
+
+**Scope note:** editing covers colors/tolerance, logo `minWidthPx` /
+`safeZonePct`, voice, and prohibited words — not the logo **file** itself.
+Logo upload/registration is a separate concern, deliberately out of scope
+here; `logo.path` is shown read-only in both editors.
+
 ## Success metrics (dashboard)
 
 variants produced · time saved vs. manual baseline · cost per variant ·
@@ -300,6 +355,11 @@ Quickstart) rather than mocked in a unit test suite, per the project's
 - Copy quality in languages I don't speak can't be fully QA'd → human-in-the-loop is the real answer.
 - Concurrency is in-process (prod: persistent worker + SQS).
 - Region→locale map is coarse; real i18n uses CLDR/BCP-47 with market variants.
+- A campaign's brand-guidelines edit (`PATCH /api/campaigns/[id]/guidelines`)
+  only updates the in-memory job — same in-memory-state limitation as
+  Regenerate. It's not lost in the sense that matters though: it's staged,
+  working-state, and reaches S3 the moment the campaign is Saved, same as
+  the brief.
 
 ## Bonus features implemented
 
